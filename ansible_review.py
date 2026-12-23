@@ -300,6 +300,19 @@ DEFAULT_RULES = """\
 Grade the Ansible content against the rules below. Every finding must cite a
 rule id. Severity: `critical` (must fix), `warning` (should fix), `info` (nit).
 
+Prefer simplicity: use the smallest construct that does the job. Where a rule
+below conflicts with cleverness, simplicity wins.
+
+## Simplicity
+- SIM1: No unnecessary variables, for example:
+  - Variables that get filled with other variables and are never modified.
+  - Variables that provide no configurability and are used sparsely.
+- SIM2: No `| default` or checks in places where the variable cannot be empty, for example:
+  - Variables that are defined in defaults/main or vars/main.
+  - Variables that get set earlier in the playbook.
+- SIM3: No big series of complicated shell commands or set_facts that end in a
+  shell command. Use a script instead.
+
 ## Structure & Organization
 - S1: Roles follow the conventional layout: `roles/<name>/{tasks,handlers,defaults,vars,meta,templates,files}`.
 - S2: One playbook per site/service; no monolithic playbook mixing unrelated concerns.
