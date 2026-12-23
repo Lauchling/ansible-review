@@ -44,6 +44,7 @@ max_turns: 30
 temperature: 0.2
 timeout: 120
 retries: 2                           # retries for transient failures (429/5xx/network/timeout); exponential backoff
+search_timeout: 10                  # hard wall-clock bound (seconds) for one search_files run
 pass_score: 70                        # minimum score (0-100) for a "pass" verdict
 # exclude:
 #   - "inventory/*secret*"
@@ -221,6 +222,14 @@ an excluded path are never returned by `read_file`, `list_dir`, or
 root-relative path, so a symlink alias or an internal `..` segment cannot be
 used to read around them.
 
+`search_files` bounds the model-supplied regex, because the LLM request
+timeout does not cover tool execution and a catastrophic-backtracking pattern
+can burn CPU unboundedly: patterns are capped at 200 characters, nested
+quantifiers like `(a+)+` are rejected with feedback the model can act on, and
+every scan runs in a child process that is killed after `search_timeout`
+seconds (default 10). Invalid patterns are reported back to the model instead
+of failing the run.
+
 ## Tests
 
 - `python3 tests/test_logging.py` drives the real tool against a scripted mock
@@ -247,5 +256,11 @@ used to read around them.
 - `python3 tests/test_excludes.py` covers exclude-rule enforcement on reads:
   direct excluded reads, nested paths, internal `..` segments, and file and
   directory symlink aliases — excluded content is never returned.
+- `python3 tests/test_search_timeout.py` covers the bounded execution of
+  model-supplied regexes: the length cap, nested-quantifier rejection (with
+  safe patterns left alone), invalid-regex feedback, the execution-timeout
+  bound, and — with the hang fixtures isolated in their own process group —
+  that a catastrophic-backtracking pattern terminates instead of hanging the
+  harness.
 
 No live API or network access needed.

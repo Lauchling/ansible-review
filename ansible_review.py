@@ -28,6 +28,7 @@ import json
 import math
 import os
 import re
+import socket
 import sys
 import time
 import urllib.error
@@ -39,6 +40,98 @@ VERSION = "0.1.0"
 # Minimum score (0-100) required for a "pass" verdict. Configurable via the
 # `pass_score` config key or the --pass-score flag.
 DEFAULT_PASS_SCORE = 70
+
+# Bounds on model-supplied regexes (search_files tool).
+#
+# The pattern the model supplies is compiled and applied to every line of
+# every file under the review root (files up to 2 MB). A catastrophic
+# backtracking pattern (e.g. (a+)+ against a long run of 'a') can burn CPU
+# unboundedly, and the configured LLM request timeout does not cover tool
+# execution. Two defenses:
+#   1. static pattern limits — a length cap and rejection of nested
+#      quantifiers (the classic backtracking shape), with immediate feedback
+#      returned to the model;
+#   2. a hard wall-clock execution timeout, enforced by running the scan in
+#      a child process that is SIGKILLed when it exceeds the bound. Signals
+#      cannot interrupt the C regex engine (a hung matcher never checks for
+#      them) and a thread cannot be killed, so a separate process is the only
+#      reliable guarantee.
+DEFAULT_SEARCH_TIMEOUT = 10.0  # seconds; config key: search_timeout
+MAX_SEARCH_PATTERN_LEN = 200   # characters
+
+# A quantifier applied to a group whose content itself contains a quantifier:
+# the classic catastrophic-backtracking shape ((a+)+, ((a+))+, (a*)*, ...).
+_QUANT_BODY_RE = re.compile(r"\{[0-9,]+\}")
+
+
+def _nested_quantifier_match(pattern):
+    """Return the nested-quantifier snippet found in ``pattern``, else None.
+
+    Scans for a quantifier applied to a group whose content itself contains a
+    quantifier (directly or through a nested group) — the classic
+    catastrophic-backtracking shape. A quantifier *inside* a group is harmless
+    on its own (independent quantifiers do not multiply); only a quantifier
+    OUTSIDE such a group creates the exponential shape. Heuristic fast-fail;
+    the execution timeout remains the hard guarantee against anything that
+    slips through.
+    """
+    stack = []  # open groups as (had_quantifier, open_index)
+    in_class = False
+    i = 0
+    n = len(pattern)
+    while i < n:
+        c = pattern[i]
+        if c == "\\":
+            i += 2
+            continue
+        if in_class:
+            if c == "]":
+                in_class = False
+            i += 1
+            continue
+        if c == "[":
+            in_class = True
+            i += 1
+            continue
+        if c == "(":
+            stack.append((False, i))
+            i += 1
+            continue
+        if c == ")":
+            if stack:
+                had_q, open_at = stack.pop()
+                if had_q and stack:
+                    stack[-1] = (True, stack[-1][1])  # propagate to parent
+                j = i + 1
+                if j < n:
+                    if pattern[j] in "+*":
+                        if had_q:
+                            return pattern[open_at:j + 1]
+                        i = j + 1
+                        continue
+                    m = _QUANT_BODY_RE.match(pattern, j)
+                    if m:
+                        if had_q:
+                            return pattern[open_at:m.end()]
+                        i = m.end()
+                        continue
+            i += 1
+            continue
+        if c in "+*" or c == "{":
+            if c == "{":
+                m = _QUANT_BODY_RE.match(pattern, i)
+                if not m:
+                    i += 1
+                    continue
+                end = m.end()
+            else:
+                end = i + 1
+            if stack:
+                stack[-1] = (True, stack[-1][1])
+            i = end
+            continue
+        i += 1
+    return None
 
 # --------------------------------------------------------------------------
 # Errors
@@ -460,6 +553,7 @@ def validate_config(cfg):
     _config_float(cfg, "temperature", 0.2, minimum=0)
     _config_float(cfg, "timeout", 120, positive=True)
     _config_int(cfg, "retries", 2, minimum=0)
+    _config_float(cfg, "search_timeout", DEFAULT_SEARCH_TIMEOUT, positive=True)
 
 
 # --------------------------------------------------------------------------
@@ -658,6 +752,17 @@ class Excluder:
 
     def __init__(self, cfg):
         self.patterns = DEFAULT_EXCLUDES + [str(x) for x in (cfg.get("exclude") or [])]
+
+    @classmethod
+    def from_patterns(cls, patterns):
+        """Build an Excluder directly from a pattern list.
+
+        Used by the bounded search child process, which receives primitives
+        (root, patterns, pattern, rel) rather than a live executor.
+        """
+        obj = cls.__new__(cls)
+        obj.patterns = list(patterns)
+        return obj
 
     def __call__(self, rel_parts, name):
         if name in EXCLUDED_DIR_NAMES:
@@ -972,7 +1077,10 @@ def llm_call(cfg, messages, tools, progress=None, stats=None):
             raise ReviewError(f"LLM request failed — {last_err}")
         except (json.JSONDecodeError, KeyError, IndexError, TypeError) as e:
             raise ReviewError(f"LLM returned an unexpected response: {_one_line(e)}")
-        except TimeoutError:
+        # socket.timeout is not a TimeoutError subclass on Python <= 3.9 (it
+        # became an alias in 3.10) and urllib re-raises read timeouts bare,
+        # so both names must be caught for the retry/exit-2 path.
+        except (TimeoutError, socket.timeout):
             last_err = "timeout"
             if attempt < retries:
                 delay = 2
@@ -1070,7 +1178,9 @@ def probe_endpoint(cfg, api_key):
                 time.sleep(2 * (attempt + 1))
                 continue
             return False, last_detail, "connectivity"
-        except TimeoutError:
+        # socket.timeout is not a TimeoutError subclass on Python <= 3.9 (it
+        # became an alias in 3.10); catch both so timeouts retry and exit 2.
+        except (TimeoutError, socket.timeout):
             last_detail = "timed out"
             if attempt < retries:
                 time.sleep(2)
@@ -1207,7 +1317,9 @@ TOOL_SCHEMAS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "pattern": {"type": "string", "description": "Regular expression to search for."},
+                    "pattern": {"type": "string", "description": (
+                        f"Regular expression to search for (max {MAX_SEARCH_PATTERN_LEN} "
+                        "chars; no nested quantifiers like (a+)+).")},
                     "path": {"type": "string", "description": "Subdirectory to search in; '.' for the whole root."},
                 },
                 "required": ["pattern"],
@@ -1247,10 +1359,82 @@ TOOL_SCHEMAS = [
 ]
 
 
+def _scan_for_matches(root, excluded, rx, rel):
+    """Walk the tree under ``root/rel`` and return the search_files result.
+
+    ``root`` must be a resolved Path. This is the body of the bounded search
+    child process — it must not assume anything about parent state. Sandbox
+    and exclusion policy is identical to read_file: a file is only read when
+    its fully-resolved path stays inside the review root and no component of
+    the resolved root-relative path is excluded.
+    """
+    base = safe_path(root, rel)
+    hits = []
+    for dirpath, dirnames, filenames in os.walk(base):
+        dirnames[:] = [d for d in dirnames if not excluded(
+            os.path.relpath(dirpath, root).split("/"), d)]
+        for fn in sorted(filenames):
+            if excluded(os.path.relpath(dirpath, root).split("/"), fn):
+                continue
+            fp = Path(dirpath) / fn
+            try:
+                resolved = fp.resolve()
+            except OSError:
+                continue
+            if not _inside_root(root, resolved):
+                continue
+            rel_resolved = root_rel(root, resolved)
+            if rel_resolved is not None and excluded.path_excluded(rel_resolved):
+                continue
+            try:
+                if fp.stat().st_size > 2_000_000:
+                    continue
+                content = fp.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for i, line in enumerate(content.splitlines(), 1):
+                if rx.search(line):
+                    try:
+                        show = fp.relative_to(root)
+                    except ValueError:
+                        show = fp
+                    hits.append(f"{show}:{i}: {line.strip()[:200]}")
+                    if len(hits) >= 100:
+                        hits.append("... (truncated at 100 matches)")
+                        return "\n".join(hits)
+    return "\n".join(hits) if hits else "(no matches)"
+
+
+def _search_child_worker(conn, root, patterns, pattern, rel):
+    """Child-process body for a bounded search_files run.
+
+    Sends (status, payload) back over the pipe; every failure mode becomes an
+    'error' payload so the parent never blocks forever. The parent SIGKILLs
+    this process when the wall-clock bound is exceeded.
+    """
+    try:
+        excluded = Excluder.from_patterns(patterns)
+        rx = re.compile(pattern)
+        conn.send(("ok", _scan_for_matches(Path(root), excluded, rx, rel)))
+    except Exception as e:  # noqa: BLE001 — any failure must still reach the parent
+        try:
+            conn.send(("error", _one_line(e)))
+        except Exception:
+            pass
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 class ToolExecutor:
-    def __init__(self, root, excluded):
+    def __init__(self, root, excluded, search_timeout=None):
         self.root = Path(root).resolve()
         self.excluded = excluded
+        # Hard wall-clock bound (seconds) for one search_files run.
+        self.search_timeout = float(
+            DEFAULT_SEARCH_TIMEOUT if search_timeout is None else search_timeout)
 
     def list_dir(self, args):
         rel = str(args.get("path") or ".")
@@ -1291,51 +1475,87 @@ class ToolExecutor:
     def search_files(self, args):
         pattern = str(args.get("pattern") or "")
         rel = str(args.get("path") or ".")
+        # Static pattern limits: cheap, immediate feedback for the model
+        # before any scan runs. The hard guarantee is the execution timeout
+        # enforced in _run_bounded_search below.
+        if len(pattern) > MAX_SEARCH_PATTERN_LEN:
+            return (f"pattern too long ({len(pattern)} chars, "
+                    f"max {MAX_SEARCH_PATTERN_LEN}) — use a shorter, more specific regex")
+        nested = _nested_quantifier_match(pattern)
+        if nested:
+            return (f"rejected pattern: {nested!r} nests a quantifier inside a "
+                    "quantified group (catastrophic backtracking risk) — "
+                    "rewrite without nested quantifiers")
         try:
-            rx = re.compile(pattern)
+            re.compile(pattern)
         except re.error as e:
             return f"invalid regex: {e}"
-        base = safe_path(self.root, rel)
-        hits = []
-        for dirpath, dirnames, filenames in os.walk(base):
-            dirnames[:] = [d for d in dirnames if not self.excluded(
-                os.path.relpath(dirpath, self.root).split("/"), d)]
-            for fn in sorted(filenames):
-                if self.excluded(os.path.relpath(dirpath, self.root).split("/"), fn):
-                    continue
-                fp = Path(dirpath) / fn
-                # Sandbox policy (same as read_file): a file is only read when
-                # its fully-resolved path stays inside the review root. A
-                # symlink whose target escapes the root is skipped here, so a
-                # bulk scan can never disclose content from outside the root.
+        # Validate the path in the parent so the documented ReviewError
+        # contract is preserved: the child process would otherwise turn the
+        # escape rejection into a returned string instead of raising.
+        safe_path(self.root, rel)
+        return self._run_bounded_search(pattern, rel)
+
+    def _run_bounded_search(self, pattern, rel):
+        """Execute the scan in a child process with a hard wall-clock bound.
+
+        The bound is enforced with SIGKILL after ``self.search_timeout``
+        seconds: signals cannot interrupt the C regex engine (a hung matcher
+        never checks for them) and a thread cannot be killed, so a separate
+        process is the only reliable guarantee.
+        """
+        import multiprocessing
+        try:
+            ctx = multiprocessing.get_context("fork")
+        except ValueError:
+            # Non-Unix platform: fall back to the default start method
+            # (spawn on Windows). The worker args are primitives, so this
+            # works there too.
+            ctx = multiprocessing.get_context()
+        parent_conn, child_conn = ctx.Pipe()
+        proc = ctx.Process(
+            target=_search_child_worker,
+            args=(child_conn, str(self.root), list(self.excluded.patterns), pattern, rel),
+        )
+        try:
+            proc.start()
+        except OSError:
+            # Could not start a child at all: degrade to an unbounded
+            # in-process run (the static pattern limits still apply) rather
+            # than failing the whole search.
+            parent_conn.close()
+            child_conn.close()
+            return _scan_for_matches(self.root, self.excluded, re.compile(pattern), rel)
+        child_conn.close()  # the parent keeps only the read end
+        deadline = time.monotonic() + self.search_timeout
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    if proc.is_alive():
+                        proc.kill()  # SIGKILL — always works, even mid-backtrack
+                    proc.join()
+                    return (f"search timed out after {self.search_timeout:g}s — "
+                            "the pattern is too expensive for the input; simplify it")
+                if parent_conn.poll(remaining):
+                    try:
+                        status, payload = parent_conn.recv()
+                    except (EOFError, OSError):
+                        return "search failed: the search process ended without a result"
+                    if proc.is_alive():
+                        proc.join(1)
+                    if status == "ok":
+                        return payload
+                    return f"search failed: {payload}"
+                if not proc.is_alive():
+                    return "search failed: the search process ended without a result"
+        finally:
+            parent_conn.close()
+            if not proc.is_alive():
                 try:
-                    resolved = fp.resolve()
-                except OSError:
-                    continue
-                if not _inside_root(self.root, resolved):
-                    continue
-                # Exclude rules are applied to the resolved path as well, so a
-                # symlink inside the root cannot point at an excluded file.
-                rel_resolved = root_rel(self.root, resolved)
-                if rel_resolved is not None and self.excluded.path_excluded(rel_resolved):
-                    continue
-                try:
-                    if fp.stat().st_size > 2_000_000:
-                        continue
-                    content = fp.read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    continue
-                for i, line in enumerate(content.splitlines(), 1):
-                    if rx.search(line):
-                        try:
-                            show = fp.relative_to(self.root)
-                        except ValueError:
-                            show = fp
-                        hits.append(f"{show}:{i}: {line.strip()[:200]}")
-                        if len(hits) >= 100:
-                            hits.append("... (truncated at 100 matches)")
-                            return "\n".join(hits)
-        return "\n".join(hits) if hits else "(no matches)"
+                    proc.close()
+                except Exception:
+                    pass
 
     def dispatch(self, name, args):
         if name == "list_dir":
@@ -1454,7 +1674,9 @@ def run_agent(cfg, root, rules_text, excluded, tree, progress, dump_path=None, s
         except OSError as e:
             progress.warn(f"could not write message dump: {e}")
 
-    tools = ToolExecutor(root, excluded)
+    tools = ToolExecutor(root, excluded,
+                         search_timeout=_config_float(cfg, "search_timeout",
+                                                      DEFAULT_SEARCH_TIMEOUT, positive=True))
     turns = 0
     try:
         while turns < max_turns:
