@@ -68,8 +68,44 @@ ansible-review [--config FILE] [--path DIR] [--init] [--force]
 - `--path` — ansible root to review (default: cwd)
 - `--init` / `--force` — write a starter config + rules; `--force` overwrites
 - `--json` / `--markdown` — also write a machine-readable report
-- `--verbose` — print tool calls to stderr
+- `--verbose` — extra detail on stderr (full tool arguments, result previews,
+  model replies)
 - `--no-color` — disable ANSI colors (also honors `NO_COLOR`)
+
+## Terminal output
+
+The report goes to **stdout** and nothing else does — scripts can consume it
+directly. Everything else goes to **stderr** as a timestamped progress log, so
+a long review is never opaque:
+
+```
+[  0.0s] ansible-review 0.1.0 — LLM cleanliness review
+[  0.0s] root:   /srv/ansible
+[  0.0s] config: ansible-review.yaml
+[  0.0s] rules:  rules.md
+[  0.0s] model:  gpt-5.2 @ https://api.openai.com/v1
+[  0.0s] budget: max_turns=30 timeout=120s retries=2
+[  0.0s] ── Phase 1/3 · Prepare ────────────────────────
+[  0.1s] rules loaded: 16 rules
+[  0.1s] directory tree: 42 entries
+[  0.1s] ── Phase 2/3 · Review playbook ─────────────────
+[  0.1s] Turn 1/30 — waiting for model…
+[  2.3s] → list_dir path=.
+[  2.4s] ✓ list_dir → 14 entries
+[  2.4s] Turn 2/30 — waiting for model…
+[  5.1s] → read_file path='roles/web/tasks/main.yml'
+[  5.2s] ✓ read_file → 3.1 KB · 112 lines
+[  5.2s] Turn 3/30 — waiting for model…
+[ 41.8s] → submit_report verdict=fail findings=5
+[ 41.8s] ✓ submit_report received (5 findings) — finalizing
+[ 41.8s] ── Phase 3/3 · Finalize report ────────────────
+[ 41.9s] ✓ done — verdict FAIL score 55/100 · 5 findings (1 critical, 3 warnings, 1 info) · elapsed 42s
+```
+
+Each line is stamped with the elapsed time. Phases, the turn counter, every
+tool call (with its arguments and outcome), retry backoffs, and the final
+verdict summary are all announced. Tool failures (`✗`) and anomalies (`!`)
+are highlighted; `--verbose` adds the raw arguments and result previews.
 
 ## How it works
 

@@ -11,6 +11,9 @@ Exit codes:
     1  review completed, playbook deemed insufficient
     2  review could not be completed (config/API/agent error)
 
+Terminal output: the report goes to stdout; progress (phases, turns, tool
+calls, timing) goes to stderr so stdout stays machine-readable.
+
 Usage:
     ansible-review [--config FILE] [--path DIR] [--init] [--json FILE]
                    [--markdown FILE] [--verbose] [--no-color]
@@ -34,6 +37,107 @@ VERSION = "0.1.0"
 
 class ReviewError(Exception):
     """Fatal error -> exit code 2."""
+
+
+# --------------------------------------------------------------------------
+# Terminal progress logging
+# --------------------------------------------------------------------------
+
+class Progress:
+    """Structured run logging so a long review is never opaque.
+
+    Everything goes to stderr — stdout is reserved for the report so it stays
+    machine-readable. Each line carries an elapsed-time stamp; phases, turns,
+    tool calls and their outcomes are all announced. Colors follow the same
+    rules as the report (TTY + not --no-color + not NO_COLOR).
+    """
+
+    def __init__(self, verbose=False, color=False, stream=None):
+        self.verbose = verbose
+        self.color = color
+        self.stream = stream if stream is not None else sys.stderr
+        self.t0 = time.time()
+
+    def _paint(self, text, code):
+        if self.color and code:
+            return f"\033[{code}m{text}\033[0m"
+        return text
+
+    def _stamp(self):
+        return self._paint(f"[{time.time() - self.t0:6.1f}s]", "2")
+
+    def emit(self, line, code=None):
+        self.stream.write(f"{self._stamp()} {self._paint(line, code)}\n")
+        self.stream.flush()
+
+    def banner(self, lines):
+        for ln in lines:
+            self.emit(ln, "1")
+
+    def phase(self, index, total, name):
+        pad = "─" * max(0, 48 - len(name))
+        self.emit(f"── Phase {index}/{total} · {name} {pad}", "1;36")
+
+    def note(self, msg):
+        self.emit(msg)
+
+    def ok(self, msg):
+        self.emit(f"✓ {msg}", "1;32")
+
+    def warn(self, msg):
+        self.emit(f"! {msg}", "1;33")
+
+    def fail(self, msg):
+        self.emit(f"✗ {msg}", "1;31")
+
+    def turn(self, n, total):
+        self.emit(f"Turn {n}/{total} — waiting for model…")
+
+
+def human_size(n):
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n / (1024 * 1024):.1f} MB"
+
+
+def human_duration(seconds):
+    seconds = int(seconds)
+    if seconds < 60:
+        return f"{seconds}s"
+    return f"{seconds // 60}m {seconds % 60:02d}s"
+
+
+def describe_args(name, args):
+    """Compact one-line rendering of a tool call's arguments."""
+    if not isinstance(args, dict) or not args:
+        return ""
+    parts = []
+    for k, v in args.items():
+        if isinstance(v, str) and (not v or " " in v or k == "pattern"):
+            parts.append(f"{k}={v!r}")
+        else:
+            parts.append(f"{k}={v}")
+    text = " ".join(parts)
+    if len(text) > 100:
+        text = text[:97] + "..."
+    return text
+
+
+def summarize_result(name, result):
+    """One-line summary of a successful tool result for the progress log."""
+    lines = result.splitlines()
+    if name == "list_dir":
+        return f"{len(lines)} entries"
+    if name == "read_file":
+        return f"{human_size(len(result.encode('utf-8')))} · {len(lines)} lines"
+    if name == "search_files":
+        if result == "(no matches)":
+            return "no matches"
+        hits = [l for l in lines if not l.startswith("... (truncated")]
+        return f"{len(hits)} matches"
+    return f"{len(lines)} lines"
 
 
 # --------------------------------------------------------------------------
@@ -333,7 +437,7 @@ def build_tree(root, excluded, max_entries=400):
 # LLM client (OpenAI-compatible /chat/completions)
 # --------------------------------------------------------------------------
 
-def llm_call(cfg, messages, tools):
+def llm_call(cfg, messages, tools, progress=None):
     endpoint = str(cfg.get("endpoint") or "").rstrip("/")
     if not endpoint:
         raise ReviewError("config: 'endpoint' is required")
@@ -374,13 +478,19 @@ def llm_call(cfg, messages, tools):
                 pass
             last_err = f"HTTP {e.code}: {detail}"
             if e.code >= 500 and attempt < retries:
-                time.sleep(2 * (attempt + 1))
+                delay = 2 * (attempt + 1)
+                if progress:
+                    progress.warn(f"LLM request failed ({last_err}) — retry {attempt + 1}/{retries} in {delay}s")
+                time.sleep(delay)
                 continue
             raise ReviewError(f"LLM request failed — {last_err}")
         except urllib.error.URLError as e:
             last_err = f"network error: {e.reason}"
             if attempt < retries:
-                time.sleep(2 * (attempt + 1))
+                delay = 2 * (attempt + 1)
+                if progress:
+                    progress.warn(f"LLM request failed ({last_err}) — retry {attempt + 1}/{retries} in {delay}s")
+                time.sleep(delay)
                 continue
             raise ReviewError(f"LLM request failed — {last_err}")
         except (json.JSONDecodeError, KeyError, IndexError) as e:
@@ -388,7 +498,10 @@ def llm_call(cfg, messages, tools):
         except TimeoutError:
             last_err = "timeout"
             if attempt < retries:
-                time.sleep(2)
+                delay = 2
+                if progress:
+                    progress.warn(f"LLM request failed ({last_err}) — retry {attempt + 1}/{retries} in {delay}s")
+                time.sleep(delay)
                 continue
             raise ReviewError(f"LLM request failed — {last_err}")
     raise ReviewError(f"LLM request failed after retries — {last_err}")
@@ -476,10 +589,9 @@ TOOL_SCHEMAS = [
 
 
 class ToolExecutor:
-    def __init__(self, root, excluded, verbose=False):
+    def __init__(self, root, excluded):
         self.root = Path(root).resolve()
         self.excluded = excluded
-        self.verbose = verbose
 
     def list_dir(self, args):
         rel = str(args.get("path") or ".")
@@ -594,9 +706,8 @@ def try_parse_submit_from_text(text):
     return None
 
 
-def run_agent(cfg, root, rules_text, excluded, verbose):
+def run_agent(cfg, root, rules_text, excluded, tree, progress):
     max_turns = int(cfg.get("max_turns", 30))
-    tree = build_tree(root, excluded)
     system = SYSTEM_TEMPLATE.format(rules=rules_text.strip(), max_turns=max_turns)
     messages = [
         {"role": "system", "content": system},
@@ -605,11 +716,12 @@ def run_agent(cfg, root, rules_text, excluded, verbose):
             f"Directory tree:\n{tree}\n\n"
             f"Begin by exploring with the tools, then call submit_report."},
     ]
-    tools = ToolExecutor(root, excluded, verbose)
+    tools = ToolExecutor(root, excluded)
     turns = 0
 
     while turns < max_turns:
-        msg = llm_call(cfg, messages, TOOL_SCHEMAS)
+        progress.turn(turns + 1, max_turns)
+        msg = llm_call(cfg, messages, TOOL_SCHEMAS, progress)
         assistant = {"role": "assistant", "content": msg.get("content")}
         tool_calls = msg.get("tool_calls")
         if tool_calls:
@@ -617,9 +729,12 @@ def run_agent(cfg, root, rules_text, excluded, verbose):
         messages.append(assistant)
 
         if not tool_calls:
-            parsed = try_parse_submit_from_text(msg.get("content") or "")
+            text = msg.get("content") or ""
+            parsed = try_parse_submit_from_text(text)
             if parsed:
+                progress.ok("model submitted the report as plain text — finalizing")
                 return finalize(parsed, root, cfg)
+            progress.warn(f"model replied without a tool call ({len(text)} chars) — nudging it to continue")
             messages.append({"role": "user", "content":
                 "You replied without calling any tool. Continue your review, "
                 "or call submit_report if you are done."})
@@ -628,47 +743,61 @@ def run_agent(cfg, root, rules_text, excluded, verbose):
 
         for tc in tool_calls:
             fn = tc.get("function") or {}
-            name = fn.get("name") or ""
+            name = fn.get("name") or "?"
             raw_args = fn.get("arguments") or "{}"
             try:
                 args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
             except json.JSONDecodeError:
+                progress.fail(f"{name} — tool arguments were not valid JSON")
                 messages.append({"role": "tool", "tool_call_id": tc.get("id", ""),
                                  "content": f"error: tool arguments were not valid JSON: {raw_args[:200]}"})
-                if verbose:
-                    print(f"  [tool] {name} -> invalid args", file=sys.stderr)
                 continue
-            if verbose:
-                print(f"  [tool] {name}({json.dumps(args, ensure_ascii=False)[:160]})", file=sys.stderr)
+            progress.emit(f"→ {name} {describe_args(name, args)}".rstrip())
+            if progress.verbose:
+                progress.emit(f"    raw args: {str(raw_args)[:400]}")
 
             if name == "submit_report":
+                n_findings = len(args.get("findings") or []) if isinstance(args, dict) else 0
+                progress.ok(f"submit_report received ({n_findings} findings) — finalizing")
                 return finalize(args, root, cfg)
             try:
                 result = tools.dispatch(name, args if isinstance(args, dict) else {})
             except ReviewError as e:
+                progress.fail(f"{name} → {e}")
                 result = f"error: {e}"
             except Exception as e:  # noqa: BLE001 — tool errors must not crash the review
+                progress.fail(f"{name} → {type(e).__name__}: {e}")
                 result = f"error: {type(e).__name__}: {e}"
+            else:
+                if result.startswith("invalid regex"):
+                    progress.warn(f"{name} → {result}")
+                else:
+                    progress.ok(f"{name} → {summarize_result(name, result)}")
+                if progress.verbose:
+                    progress.emit(f"    result: {result[:200]}".replace("\n", " "))
             messages.append({"role": "tool", "tool_call_id": tc.get("id", ""), "content": result})
         turns += 1
 
     # Out of turns: one final forced attempt without tools.
+    progress.warn(f"turn budget exhausted ({max_turns} turns) — requesting a final submission")
     messages.append({"role": "user", "content":
         "You have exhausted your turns. You must call submit_report now with your "
         "best assessment, even if incomplete."})
-    msg = llm_call(cfg, messages, TOOL_SCHEMAS)
+    msg = llm_call(cfg, messages, TOOL_SCHEMAS, progress)
     assistant = {"role": "assistant", "content": msg.get("content")}
     if msg.get("tool_calls"):
         assistant["tool_calls"] = msg["tool_calls"]
         for tc in msg["tool_calls"]:
             fn = tc.get("function") or {}
             if fn.get("name") == "submit_report":
+                progress.emit("→ submit_report (final, forced)")
                 try:
                     return finalize(json.loads(fn.get("arguments") or "{}"), root, cfg)
                 except json.JSONDecodeError:
                     pass
     parsed = try_parse_submit_from_text(msg.get("content") or "")
     if parsed:
+        progress.ok("model submitted the report as plain text — finalizing")
         return finalize(parsed, root, cfg)
     raise ReviewError("agent did not submit a report within max_turns")
 
@@ -865,7 +994,8 @@ def main(argv=None):
     ap.add_argument("--force", action="store_true", help="with --init: overwrite existing files")
     ap.add_argument("--json", dest="json_out", help="also write the report as JSON to this file")
     ap.add_argument("--markdown", dest="md_out", help="also write the report as Markdown to this file")
-    ap.add_argument("--verbose", action="store_true", help="print tool calls to stderr")
+    ap.add_argument("--verbose", action="store_true",
+                    help="extra detail on stderr (full tool arguments, result previews, model replies)")
     ap.add_argument("--no-color", action="store_true", help="disable ANSI colors")
     ap.add_argument("--version", action="version", version=f"ansible-review {VERSION}")
     args = ap.parse_args(argv)
@@ -873,6 +1003,8 @@ def main(argv=None):
     if args.init:
         return do_init(force=args.force)
 
+    use_color = sys.stdout.isatty() and not args.no_color and not os.environ.get("NO_COLOR")
+    progress = Progress(verbose=args.verbose, color=use_color)
     try:
         cfg_path = find_config(args.config)
         cfg = load_config(cfg_path)
@@ -881,27 +1013,52 @@ def main(argv=None):
         if not root.is_dir():
             raise ReviewError(f"not a directory: {args.path}")
         excluded = make_excluder(cfg)
-        use_color = sys.stdout.isatty() and not args.no_color and not os.environ.get("NO_COLOR")
 
-        if args.verbose:
-            print(f"[ansible-review] root={root} config={cfg_path} rules={rules_path}", file=sys.stderr)
+        progress.banner([
+            f"ansible-review {VERSION} — LLM cleanliness review",
+            f"root:   {root}",
+            f"config: {cfg_path}",
+            f"rules:  {rules_path}",
+            f"model:  {cfg.get('model')} @ {cfg.get('endpoint')}",
+            f"budget: max_turns={cfg.get('max_turns', 30)} "
+            f"timeout={cfg.get('timeout', 120)}s retries={cfg.get('retries', 2)}",
+        ])
+        progress.phase(1, 3, "Prepare")
+        rule_count = sum(1 for ln in rules_text.splitlines() if ln.strip().startswith("- "))
+        progress.note(f"rules loaded: {rule_count} rules")
+        tree = build_tree(root, excluded)
+        progress.note(f"directory tree: {len(tree.splitlines())} entries")
 
-        report = run_agent(cfg, root, rules_text, excluded, args.verbose)
+        progress.phase(2, 3, "Review playbook")
+        report = run_agent(cfg, root, rules_text, excluded, tree, progress)
+
+        progress.phase(3, 3, "Finalize report")
         print(render_report(report, use_color))
 
         if args.json_out:
             write_json(report, args.json_out)
-            print(f"\n[json] wrote {args.json_out}", file=sys.stderr)
+            progress.ok(f"json report written: {args.json_out}")
         if args.md_out:
             write_markdown(report, args.md_out)
-            print(f"[markdown] wrote {args.md_out}", file=sys.stderr)
+            progress.ok(f"markdown report written: {args.md_out}")
+
+        counts = {"critical": 0, "warning": 0, "info": 0}
+        for f in report["findings"]:
+            counts[f["severity"]] += 1
+        score = f" score {report['score']}/100" if report["score"] is not None else ""
+        progress.ok(
+            f"done — verdict {report['verdict'].upper()}{score} · "
+            f"{len(report['findings'])} findings "
+            f"({counts['critical']} critical, {counts['warning']} warnings, {counts['info']} info) · "
+            f"elapsed {human_duration(time.time() - progress.t0)}"
+        )
 
         return 0 if report["verdict"] == "pass" else 1
     except ReviewError as e:
-        print(f"error: {e}", file=sys.stderr)
+        progress.fail(f"review failed: {e}")
         return 2
     except KeyboardInterrupt:
-        print("interrupted", file=sys.stderr)
+        progress.warn(f"interrupted after {human_duration(time.time() - progress.t0)}")
         return 2
 
 
