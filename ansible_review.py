@@ -496,13 +496,23 @@ def fnmatch_rel(rel, pat):
     return fnmatch(rel, pat) or fnmatch(os.path.basename(rel), pat)
 
 
+def _inside_root(root_resolved, p):
+    """True if resolved path p is root_resolved itself or lies under it.
+
+    Single source of truth for the sandbox containment policy. Both direct
+    reads (read_file, via safe_path) and bulk scans (search_files) must use
+    this so a symlink can never disclose content from outside the review root.
+    """
+    return p == root_resolved or str(p).startswith(str(root_resolved) + os.sep)
+
+
 def safe_path(root, rel):
     """Resolve rel inside root; reject escapes."""
     root = root.resolve()
     if rel in ("", ".", "/"):
         return root
     p = (root / rel).resolve()
-    if not str(p).startswith(str(root) + os.sep) and p != root:
+    if not _inside_root(root, p):
         raise ReviewError(f"path escapes review root: {rel}")
     return p
 
@@ -943,6 +953,16 @@ class ToolExecutor:
                 if self.excluded(os.path.relpath(dirpath, self.root).split("/"), fn):
                     continue
                 fp = Path(dirpath) / fn
+                # Sandbox policy (same as read_file): a file is only read when
+                # its fully-resolved path stays inside the review root. A
+                # symlink whose target escapes the root is skipped here, so a
+                # bulk scan can never disclose content from outside the root.
+                try:
+                    resolved = fp.resolve()
+                except OSError:
+                    continue
+                if not _inside_root(self.root, resolved):
+                    continue
                 try:
                     if fp.stat().st_size > 2_000_000:
                         continue
