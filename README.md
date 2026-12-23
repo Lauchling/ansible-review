@@ -117,3 +117,10 @@ within `max_turns`, the run fails with exit `2`.
 
 File reads are sandboxed to the review root (path escapes are rejected) and
 truncated at ~24KB.
+
+## Tests
+
+`python3 tests/test_logging.py` drives the real tool against a scripted mock
+of the model endpoint (stdlib only) and asserts exit codes, stdout purity, and
+the stderr progress log across happy, failure, retry, and sandbox-escape
+scenarios. No live API or network access needed.
