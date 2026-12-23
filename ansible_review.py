@@ -432,17 +432,22 @@ def bundled_config_path():
 
 
 def find_config(explicit):
+    """Locate the config file. Returns None when no config file exists.
+
+    Explicit --config still hard-fails if the given path is missing; the
+    caller decides how to handle a missing *fallback* config (env-only mode).
+    """
     if explicit:
         p = Path(explicit)
         if not p.is_file():
             raise ReviewError(f"config file not found: {p}")
         return p
-    # 1. Working directory
+    # 1. Working directory (local config)
     for name in ("ansible-review.yaml", "ansible-review.yml", ".ansible-review.yaml", ".ansible-review.yml"):
         p = Path.cwd() / name
         if p.is_file():
             return p
-    # 2. User-level config
+    # 2. User-level config (global config)
     home_cfg = Path.home() / ".config" / "ansible-review" / "config.yaml"
     if home_cfg.is_file():
         return home_cfg
@@ -450,10 +455,48 @@ def find_config(explicit):
     script_cfg = bundled_config_path()
     if script_cfg is not None:
         return script_cfg
-    raise ReviewError(
-        "no config file found (looked for ansible-review.yaml / .ansible-review.yaml in cwd, "
-        "~/.config/ansible-review/config.yaml, and next to the script). Run 'ansible-review --init' first."
-    )
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Environment-variable config overrides
+#
+# Priority: env > local config (cwd) > global config (user / bundled).
+# Every ANSIBLE_REVIEW_<KEY> variable overrides the same key from the config
+# file. Blank values are ignored so an empty var never clobbers a file value.
+# ---------------------------------------------------------------------------
+
+ENV_PREFIX = "ANSIBLE_REVIEW_"
+
+# env-var suffix -> config key. Numeric values are kept as strings; the
+# existing _config_int / _config_float / resolve_pass_score helpers coerce
+# them at their point of use, so no extra parsing is needed here.
+ENV_CONFIG_KEYS = {
+    "MODEL": "model",
+    "ENDPOINT": "endpoint",
+    "API_KEY": "api_key",
+    "API_KEY_ENV": "api_key_env",
+    "RULES": "rules",
+    "PASS_SCORE": "pass_score",
+    "MAX_TURNS": "max_turns",
+    "TIMEOUT": "timeout",
+    "RETRIES": "retries",
+    "TEMPERATURE": "temperature",
+    "SEARCH_TIMEOUT": "search_timeout",
+}
+
+
+def env_config_overrides():
+    """Config values supplied via ANSIBLE_REVIEW_* environment variables."""
+    overrides = {}
+    for suffix, key in ENV_CONFIG_KEYS.items():
+        val = os.environ.get(ENV_PREFIX + suffix)
+        if val:  # non-empty only
+            overrides[key] = val
+    excl = os.environ.get(ENV_PREFIX + "EXCLUDE")
+    if excl and excl.strip():
+        overrides["exclude"] = [p.strip() for p in excl.split(",") if p.strip()]
+    return overrides
 
 
 def resolve_api_key(cfg):
@@ -719,7 +762,8 @@ def load_rules(cfg_path, cfg):
     p = Path(rules_rel)
     if p.is_file():
         local_path = p
-    else:
+    elif cfg_path is not None:
+        # Resolve a rules path that is relative to the config file's directory.
         p2 = Path(cfg_path).parent / rules_rel
         if p2.is_file():
             local_path = p2
@@ -2089,13 +2133,27 @@ def main(argv=None):
     progress = Progress(verbose=args.verbose, color=use_color)
     try:
         cfg_path = find_config(args.config)
-        cfg = load_config(cfg_path)
+        overrides = env_config_overrides()
+        if cfg_path is not None:
+            cfg = load_config(cfg_path)
+        else:
+            if not overrides:
+                raise ReviewError(
+                    "no config file found (looked for ansible-review.yaml / "
+                    ".ansible-review.yaml in cwd, ~/.config/ansible-review/config.yaml, "
+                    "and next to the script) and no ANSIBLE_REVIEW_* environment "
+                    "variables set. Run 'ansible-review --init' first."
+                )
+            cfg = {}
+        # env > local config > global config: env vars win over the file.
+        cfg.update(overrides)
         # Fail fast on invalid numeric config before any I/O or network work.
         validate_config(cfg)
 
         if args.test:
             if args.verbose:
-                print(f"[ansible-review] endpoint test config={cfg_path}", file=sys.stderr)
+                print(f"[ansible-review] endpoint test config={cfg_path or '(env)'}",
+                      file=sys.stderr)
             result = run_endpoint_test(cfg, args.verbose)
             print(render_test_report(result, use_color))
             return 0 if result["ok"] else 2
@@ -2117,7 +2175,7 @@ def main(argv=None):
         progress.banner([
             f"ansible-review {VERSION} — LLM cleanliness review",
             f"root:   {root}",
-            f"config: {cfg_path}",
+            f"config: {cfg_path if cfg_path is not None else '(env)'}",
             f"rules:  {rules_path}",
             f"model:  {cfg.get('model') or '(unset)'} @ {cfg.get('endpoint') or '(unset)'}",
             f"budget: max_turns={cfg.get('max_turns', 30)} "

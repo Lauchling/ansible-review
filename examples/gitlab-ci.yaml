@@ -109,8 +109,8 @@ ansible-review:
         exit 1
       fi
     # 3. Fetch secrets from CyberArk Conjur.
-    #    The key is exported into the environment and referenced via api_key_env,
-    #    so it is never written to the config file.
+    #    The key is exported into the environment and referenced via
+    #    ANSIBLE_REVIEW_API_KEY_ENV, so it is never written to any file.
     - |
       LLM_API_KEY="$($CONJUR_GET_CMD "$CONJUR_API_KEY_SECRET")"
       if [ -z "$LLM_API_KEY" ]; then
@@ -118,19 +118,19 @@ ansible-review:
         exit 1
       fi
       export LLM_API_KEY
-    # 4. Write the review config.
+    # 4. Configure the tool entirely through environment variables — no config
+    #    file is written. Priority is env > local config > global config, and the
+    #    bundled config next to the script is only a fallback base that these
+    #    overrides win against.
     - |
-      cat > ansible-review.yaml <<EOF
-      model: $LLM_MODEL
-      endpoint: $LLM_ENDPOINT
-      api_key_env: LLM_API_KEY
-      rules: /tmp/ansible-rules/$RULES_FILE
-      pass_score: $PASS_SCORE
-      EOF
+      export ANSIBLE_REVIEW_MODEL="$LLM_MODEL"
+      export ANSIBLE_REVIEW_ENDPOINT="$LLM_ENDPOINT"
+      export ANSIBLE_REVIEW_API_KEY_ENV="LLM_API_KEY"
+      export ANSIBLE_REVIEW_RULES="/tmp/ansible-rules/$RULES_FILE"
+      export ANSIBLE_REVIEW_PASS_SCORE="$PASS_SCORE"
     # 5. Run the review. Exit code: 0 = pass, 1 = fail, 2 = error.
     - >-
       python /opt/ansible-review/ansible_review.py
-      --config ansible-review.yaml
       --path "$REVIEW_PATH"
       --json ansible-review-report.json
       --markdown ansible-review-report.md

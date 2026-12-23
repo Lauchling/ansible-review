@@ -53,6 +53,31 @@ pass_score: 70                        # minimum score (0-100) for a "pass" verdi
 The endpoint must speak the OpenAI `/chat/completions` protocol (OpenAI,
 OpenRouter, vLLM, Ollama, an internal corporate gateway, etc.).
 
+### Environment-variable overrides (env > local config > global config)
+
+Every config key can be supplied — or overridden — through `ANSIBLE_REVIEW_*`
+environment variables. Priority is **env > local config (`./ansible-review.yaml`
+in the working dir) > global config** (`~/.config/ansible-review/config.yaml`,
+then the config shipped next to the script). Blank values are ignored, so an
+empty variable never clobbers a value coming from a config file.
+
+| Environment variable            | Config key       | Notes                           |
+|---------------------------------|------------------|---------------------------------|
+| `ANSIBLE_REVIEW_MODEL`          | `model`          |                                 |
+| `ANSIBLE_REVIEW_ENDPOINT`       | `endpoint`       |                                 |
+| `ANSIBLE_REVIEW_API_KEY`        | `api_key`        | inline key (not recommended)    |
+| `ANSIBLE_REVIEW_API_KEY_ENV`    | `api_key_env`    | name of the env var holding it  |
+| `ANSIBLE_REVIEW_RULES`          | `rules`          |                                 |
+| `ANSIBLE_REVIEW_PASS_SCORE`     | `pass_score`     |                                 |
+| `ANSIBLE_REVIEW_MAX_TURNS`      | `max_turns`      |                                 |
+| `ANSIBLE_REVIEW_TIMEOUT`        | `timeout`        |                                 |
+| `ANSIBLE_REVIEW_RETRIES`        | `retries`        |                                 |
+| `ANSIBLE_REVIEW_TEMPERATURE`    | `temperature`    |                                 |
+| `ANSIBLE_REVIEW_SEARCH_TIMEOUT` | `search_timeout` |                                 |
+| `ANSIBLE_REVIEW_EXCLUDE`        | `exclude`        | comma-separated glob list       |
+
+This is what makes config-file-free CI possible — see the GitLab CI section.
+
 ## Verdict & passing score
 
 The model returns a `verdict` and a **required** integer `score` in `0-100`.
@@ -242,8 +267,9 @@ Copy it into the target Ansible repository as `.gitlab-ci.yml` (or point the
 
 - checks out this tool from `ANSIBLE_REVIEW_REPO`,
 - fetches `rules.md` from a dedicated rules repository (`RULES_REPO_URL`),
-- reads the LLM API key from CyberArk Conjur (`conjur get …`) and passes it to
-  the tool via `api_key_env`, so the secret is never written to disk,
+- reads the LLM API key from CyberArk Conjur (`conjur get …`) and configures the
+  tool **entirely through `ANSIBLE_REVIEW_*` environment variables** — no config
+  file is written and the secret is never written to disk,
 - runs the review against the repository's playbooks and uploads the JSON +
   Markdown reports as job artifacts.
 
