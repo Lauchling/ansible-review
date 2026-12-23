@@ -15,6 +15,10 @@ below conflicts with cleverness, simplicity wins.
   - Variables that get set earlier in the playbook.
 - SIM3: No big series of complicated shell commands or set_facts that end in a
   shell command. Use a script instead.
+- SIM4: Keep the control flow clear — task files should not be too small; keep a
+  coherent piece of logic together in each file. A separate helper task file is
+  acceptable when it is large, contains one complete task, or is not part of the
+  main call flow of main.yml (it is called directly from outside the role).
 
 ## Structure & Organization
 - S1: Roles follow the conventional layout: `roles/<name>/{tasks,handlers,defaults,vars,meta,templates,files}`.
