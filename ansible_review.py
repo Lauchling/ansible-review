@@ -1,0 +1,909 @@
+#!/usr/bin/env python3
+"""
+ansible-review — LLM-powered cleanliness review for Ansible playbooks.
+
+Runs non-interactively (no chat): an LLM agent explores the playbook tree with
+tools, then submits a structured report. The report is printed to the terminal
+and the exit code signals the verdict.
+
+Exit codes:
+    0  playbook passed the review
+    1  review completed, playbook deemed insufficient
+    2  review could not be completed (config/API/agent error)
+
+Usage:
+    ansible-review [--config FILE] [--path DIR] [--init] [--json FILE]
+                   [--markdown FILE] [--verbose] [--no-color]
+"""
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+VERSION = "0.1.0"
+
+# --------------------------------------------------------------------------
+# Errors
+# --------------------------------------------------------------------------
+
+class ReviewError(Exception):
+    """Fatal error -> exit code 2."""
+
+
+# --------------------------------------------------------------------------
+# Config loading (PyYAML if available, tiny fallback parser otherwise)
+# --------------------------------------------------------------------------
+
+def _parse_scalar(s):
+    s = s.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'":
+        return s[1:-1]
+    low = s.lower()
+    if low in ("true", "yes"):
+        return True
+    if low in ("false", "no"):
+        return False
+    if low in ("null", "~", ""):
+        return None
+    try:
+        return int(s)
+    except ValueError:
+        pass
+    try:
+        return float(s)
+    except ValueError:
+        pass
+    return s
+
+
+def _mini_yaml(text):
+    """Parse the small YAML subset used by the config file (no PyYAML needed).
+
+    Supports nested mappings, lists, scalars, comments. Enough for the config
+    schema this tool defines.
+    """
+    lines = text.splitlines()
+
+    def skip_blank(i):
+        while i < len(lines) and (not lines[i].strip() or lines[i].strip().startswith("#")):
+            i += 1
+        return i
+
+    def parse(indent, i):
+        i = skip_blank(i)
+        if i >= len(lines):
+            return None, i
+        line = lines[i]
+        cur = len(line) - len(line.lstrip())
+        if cur < indent:
+            return None, i
+        # list?
+        if line.strip().startswith("- "):
+            items = []
+            while i < len(lines):
+                line = lines[i]
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    i += 1
+                    continue
+                li = len(line) - len(line.lstrip())
+                if li < indent or not stripped.startswith("- "):
+                    break
+                items.append(_parse_scalar(stripped[2:]))
+                i += 1
+            return items, i
+        # mapping
+        result = {}
+        while i < len(lines):
+            line = lines[i]
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                i += 1
+                continue
+            li = len(line) - len(line.lstrip())
+            if li < indent:
+                break
+            if li > indent:
+                raise ReviewError(f"config: unexpected indentation at line: {line!r}")
+            if ":" not in stripped:
+                raise ReviewError(f"config: expected 'key: value' at line: {line!r}")
+            key, _, val = stripped.partition(":")
+            key = key.strip()
+            val = val.strip()
+            i += 1
+            if val == "":
+                j = skip_blank(i)
+                if j < len(lines):
+                    ni = len(lines[j]) - len(lines[j].lstrip())
+                    if ni > indent:
+                        sub, i = parse(ni, i)
+                        result[key] = sub
+                        continue
+                result[key] = None
+            else:
+                result[key] = _parse_scalar(val)
+        return result, i
+
+    value, _ = parse(0, 0)
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ReviewError("config: top level must be a mapping")
+    return value
+
+
+def load_config(path):
+    text = Path(path).read_text(encoding="utf-8")
+    try:
+        import yaml  # type: ignore
+        cfg = yaml.safe_load(text)
+    except ImportError:
+        cfg = _mini_yaml(text)
+    if not isinstance(cfg, dict):
+        raise ReviewError(f"config {path}: top level must be a mapping")
+    return cfg
+
+
+def find_config(explicit):
+    if explicit:
+        p = Path(explicit)
+        if not p.is_file():
+            raise ReviewError(f"config file not found: {p}")
+        return p
+    for name in ("ansible-review.yaml", "ansible-review.yml", ".ansible-review.yaml", ".ansible-review.yml"):
+        p = Path.cwd() / name
+        if p.is_file():
+            return p
+    home_cfg = Path.home() / ".config" / "ansible-review" / "config.yaml"
+    if home_cfg.is_file():
+        return home_cfg
+    raise ReviewError(
+        "no config file found (looked for ansible-review.yaml / .ansible-review.yaml in cwd "
+        "and ~/.config/ansible-review/config.yaml). Run 'ansible-review --init' first."
+    )
+
+
+def resolve_api_key(cfg):
+    key = cfg.get("api_key")
+    if key:
+        return str(key)
+    env = cfg.get("api_key_env")
+    if env:
+        value = os.environ.get(env)
+        if not value:
+            raise ReviewError(f"api_key_env '{env}' is not set in the environment")
+        return value
+    raise ReviewError("config must define 'api_key' or 'api_key_env'")
+
+
+# --------------------------------------------------------------------------
+# Rules
+# --------------------------------------------------------------------------
+
+DEFAULT_RULES = """\
+# Ansible Playbook Review Rules
+
+Grade the Ansible content against the rules below. Every finding must cite a
+rule id. Severity: `critical` (must fix), `warning` (should fix), `info` (nit).
+
+## Structure & Organization
+- S1: Roles follow the conventional layout: `roles/<name>/{tasks,handlers,defaults,vars,meta,templates,files}`.
+- S2: One playbook per site/service; no monolithic playbook mixing unrelated concerns.
+- S3: `meta/main.yml` declares role dependencies and galaxy metadata where applicable.
+- S4: Shared logic lives in roles, not copy-pasted across playbooks.
+
+## Naming & Readability
+- N1: Every play, task, and role has a human-readable `name`.
+- N2: Playbook/role/variable names are lowercase, snake_case or hyphenated, and descriptive.
+- N3: Tasks are grouped logically with block/name banners where helpful.
+
+## Idempotency & Correctness
+- I1: No `state: latest` (or `state=latest`) without an explicit version pin; prefer `present`.
+- I2: No `command`/`shell` where a dedicated module exists (file, copy, template, apt, yum, ...).
+- I3: Destructive or state-changing tasks are guarded (`creates`, `removes`, `when`, `changed_when`).
+- I4: Handlers are notified where needed and not duplicated; no side effects inside handlers that break idempotency.
+
+## Security & Secrets
+- SEC1: No plaintext secrets in playbooks or vars (use ansible-vault or an external secret lookup).
+- SEC2: No blanket `ignore_errors: true` / `failed_when: false` masking failures without justification.
+- SEC3: Privilege escalation is scoped (`become` at play level), not sprinkled per task.
+
+## Variables & Inventory
+- V1: Role defaults live in `defaults/main.yml`, not hardcoded in tasks.
+- V2: Inventory uses meaningful hostnames/groups, not raw IPs, unless documented.
+- V3: No unused or orphaned variables; no duplicate definitions across group_vars/host_vars/defaults.
+
+## Style
+- ST1: Consistent YAML style: 2-space indent, no trailing whitespace, strings quoted when ambiguous.
+- ST2: FQCN module names (`ansible.builtin.*`) are preferred over short names.
+- ST3: `when:` conditions use variables, not magic constants; no trailing spaces or tabs in YAML.
+"""
+
+
+def load_rules(cfg_path, cfg):
+    rules_rel = cfg.get("rules") or "rules.md"
+    p = Path(rules_rel)
+    if not p.is_file():
+        # try relative to the config file
+        p = Path(cfg_path).parent / rules_rel
+    if not p.is_file():
+        raise ReviewError(f"rules file not found: {rules_rel}")
+    return p, p.read_text(encoding="utf-8")
+
+
+# --------------------------------------------------------------------------
+# Filesystem helpers (sandboxed to the review root)
+# --------------------------------------------------------------------------
+
+DEFAULT_EXCLUDES = [".git", ".ansible", ".venv", "node_modules", "*.retry", "*.log", "*.swp"]
+
+EXCLUDED_DIR_NAMES = {".git", ".ansible", ".venv", "node_modules", "__pycache__"}
+
+
+def make_excluder(cfg):
+    patterns = DEFAULT_EXCLUDES + [str(x) for x in (cfg.get("exclude") or [])]
+
+    def excluded(rel_parts, name):
+        if name in EXCLUDED_DIR_NAMES:
+            return True
+        rel = "/".join(rel_parts + [name])
+        for pat in patterns:
+            if fnmatch_rel(rel, pat) or fnmatch_rel(name, pat):
+                return True
+        return False
+
+    return excluded
+
+
+def fnmatch_rel(rel, pat):
+    from fnmatch import fnmatch
+    return fnmatch(rel, pat) or fnmatch(os.path.basename(rel), pat)
+
+
+def safe_path(root, rel):
+    """Resolve rel inside root; reject escapes."""
+    root = root.resolve()
+    if rel in ("", ".", "/"):
+        return root
+    p = (root / rel).resolve()
+    if not str(p).startswith(str(root) + os.sep) and p != root:
+        raise ReviewError(f"path escapes review root: {rel}")
+    return p
+
+
+def read_text_sandboxed(root, rel, max_bytes=24000):
+    p = safe_path(root, rel)
+    if not p.is_file():
+        raise ReviewError(f"not a file: {rel}")
+    with open(p, "rb") as f:
+        head = f.read(max_bytes + 1)
+    truncated = len(head) > max_bytes
+    data = head[:max_bytes]
+    if b"\x00" in data[:4096]:
+        return f"[binary file skipped: {rel}]", truncated
+    text = data.decode("utf-8", errors="replace")
+    if truncated:
+        text += f"\n... [truncated at {max_bytes} bytes]"
+    return text, truncated
+
+
+def build_tree(root, excluded, max_entries=400):
+    """Directory snapshot for the system prompt."""
+    lines = []
+    count = 0
+
+    def walk(d, rel_parts, depth):
+        nonlocal count
+        if depth > 12:
+            return
+        try:
+            entries = sorted(d.iterdir(), key=lambda e: (e.is_file(), e.name.lower()))
+        except OSError:
+            return
+        for e in entries:
+            if excluded(rel_parts, e.name):
+                continue
+            if e.is_dir():
+                lines.append(f"{('/'.join(rel_parts + [e.name])) + '/'}")
+                walk(e, rel_parts + [e.name], depth + 1)
+                count += 1
+            else:
+                try:
+                    size = e.stat().st_size
+                except OSError:
+                    size = -1
+                lines.append(f"{'/'.join(rel_parts + [e.name])}  ({size} bytes)")
+                count += 1
+            if count >= max_entries:
+                return
+
+    walk(root, [], 0)
+    if count >= max_entries:
+        lines.append(f"... (tree truncated at {max_entries} entries)")
+    return "\n".join(lines) if lines else "(empty directory)"
+
+
+# --------------------------------------------------------------------------
+# LLM client (OpenAI-compatible /chat/completions)
+# --------------------------------------------------------------------------
+
+def llm_call(cfg, messages, tools):
+    endpoint = str(cfg.get("endpoint") or "").rstrip("/")
+    if not endpoint:
+        raise ReviewError("config: 'endpoint' is required")
+    url = endpoint + "/chat/completions"
+    body = {
+        "model": cfg.get("model"),
+        "messages": messages,
+        "temperature": float(cfg.get("temperature", 0.2)),
+    }
+    if not body["model"]:
+        raise ReviewError("config: 'model' is required")
+    if tools:
+        body["tools"] = tools
+        body["tool_choice"] = "auto"
+    data = json.dumps(body).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    api_key = resolve_api_key(cfg)
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    retries = int(cfg.get("retries", 2))
+    timeout = float(cfg.get("timeout", 120))
+    last_err = None
+    for attempt in range(retries + 1):
+        try:
+            req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            msg = payload["choices"][0]["message"]
+            if not isinstance(msg, dict):
+                raise ReviewError("LLM returned an unexpected response shape")
+            return msg
+        except urllib.error.HTTPError as e:
+            detail = ""
+            try:
+                detail = e.read().decode("utf-8", errors="replace")[:400]
+            except Exception:
+                pass
+            last_err = f"HTTP {e.code}: {detail}"
+            if e.code >= 500 and attempt < retries:
+                time.sleep(2 * (attempt + 1))
+                continue
+            raise ReviewError(f"LLM request failed — {last_err}")
+        except urllib.error.URLError as e:
+            last_err = f"network error: {e.reason}"
+            if attempt < retries:
+                time.sleep(2 * (attempt + 1))
+                continue
+            raise ReviewError(f"LLM request failed — {last_err}")
+        except (json.JSONDecodeError, KeyError, IndexError) as e:
+            raise ReviewError(f"LLM returned an unexpected response: {e}")
+        except TimeoutError:
+            last_err = "timeout"
+            if attempt < retries:
+                time.sleep(2)
+                continue
+            raise ReviewError(f"LLM request failed — {last_err}")
+    raise ReviewError(f"LLM request failed after retries — {last_err}")
+
+
+# --------------------------------------------------------------------------
+# Tools exposed to the agent
+# --------------------------------------------------------------------------
+
+TOOL_SCHEMAS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "list_dir",
+            "description": "List the entries of a directory inside the review root. Returns names with sizes.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Directory relative to the review root; '.' for the root."}
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a text file inside the review root (truncated at ~24KB).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path relative to the review root."}
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_files",
+            "description": "Search file contents with a regex. Returns up to 100 'path:line: match' hits.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "Regular expression to search for."},
+                    "path": {"type": "string", "description": "Subdirectory to search in; '.' for the whole root."},
+                },
+                "required": ["pattern"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "submit_report",
+            "description": "Submit the final review. Call this exactly once when done.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "verdict": {"type": "string", "enum": ["pass", "fail"]},
+                    "score": {"type": "integer", "description": "Overall cleanliness score 0-100 (optional)."},
+                    "summary": {"type": "string", "description": "Short overall assessment (2-5 sentences)."},
+                    "findings": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "severity": {"type": "string", "enum": ["critical", "warning", "info"]},
+                                "rule": {"type": "string", "description": "Rule id from the rules file, e.g. I1."},
+                                "file": {"type": "string"},
+                                "line": {"type": "integer"},
+                                "message": {"type": "string"},
+                            },
+                            "required": ["severity", "message"],
+                        },
+                    },
+                },
+                "required": ["verdict", "summary", "findings"],
+            },
+        },
+    },
+]
+
+
+class ToolExecutor:
+    def __init__(self, root, excluded, verbose=False):
+        self.root = Path(root).resolve()
+        self.excluded = excluded
+        self.verbose = verbose
+
+    def list_dir(self, args):
+        rel = str(args.get("path") or ".")
+        p = safe_path(self.root, rel)
+        if not p.is_dir():
+            raise ReviewError(f"not a directory: {rel}")
+        out = []
+        for e in sorted(p.iterdir(), key=lambda e: (e.is_file(), e.name.lower())):
+            if self.excluded(rel.split("/"), e.name):
+                continue
+            if e.is_dir():
+                out.append(f"{e.name}/")
+            else:
+                try:
+                    size = e.stat().st_size
+                except OSError:
+                    size = -1
+                out.append(f"{e.name}  ({size} bytes)")
+        return "\n".join(out) if out else "(empty)"
+
+    def read_file(self, args):
+        rel = str(args.get("path") or "")
+        text, _ = read_text_sandboxed(self.root, rel)
+        return text
+
+    def search_files(self, args):
+        pattern = str(args.get("pattern") or "")
+        rel = str(args.get("path") or ".")
+        try:
+            rx = re.compile(pattern)
+        except re.error as e:
+            return f"invalid regex: {e}"
+        base = safe_path(self.root, rel)
+        hits = []
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = [d for d in dirnames if not self.excluded(
+                os.path.relpath(dirpath, self.root).split("/"), d)]
+            for fn in sorted(filenames):
+                if self.excluded(os.path.relpath(dirpath, self.root).split("/"), fn):
+                    continue
+                fp = Path(dirpath) / fn
+                try:
+                    if fp.stat().st_size > 2_000_000:
+                        continue
+                    content = fp.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                for i, line in enumerate(content.splitlines(), 1):
+                    if rx.search(line):
+                        try:
+                            show = fp.relative_to(self.root)
+                        except ValueError:
+                            show = fp
+                        hits.append(f"{show}:{i}: {line.strip()[:200]}")
+                        if len(hits) >= 100:
+                            hits.append("... (truncated at 100 matches)")
+                            return "\n".join(hits)
+        return "\n".join(hits) if hits else "(no matches)"
+
+    def dispatch(self, name, args):
+        if name == "list_dir":
+            return self.list_dir(args)
+        if name == "read_file":
+            return self.read_file(args)
+        if name == "search_files":
+            return self.search_files(args)
+        raise ReviewError(f"unknown tool: {name}")
+
+
+# --------------------------------------------------------------------------
+# Agent loop
+# --------------------------------------------------------------------------
+
+SYSTEM_TEMPLATE = """\
+You are an expert Ansible code reviewer. Your job: grade the cleanliness of the
+Ansible content under the review root, strictly following the rules below.
+
+# Review rules
+{rules}
+
+# How to work
+- Explore the directory tree with list_dir / read_file / search_files before drawing conclusions.
+- Base every finding on concrete evidence: file, line (if known), and the rule id it violates.
+- Be strict but fair. Do not invent problems that are not there. Do not pad the report.
+- You have at most {max_turns} assistant turns. Budget them.
+- When you have enough evidence, call submit_report exactly once with your verdict.
+- If you run low on turns, submit your best assessment anyway and note limitations in the summary.
+
+# Output contract
+submit_report(verdict: "pass"|"fail", score: 0-100, summary: string,
+              findings: [{{severity: "critical"|"warning"|"info", rule: string, file: string, line: int, message: string}}])
+
+verdict is "pass" only if there are no critical findings and at most one warning.
+Any critical finding, or many warnings, means "fail".
+"""
+
+
+def try_parse_submit_from_text(text):
+    """Fallback for models that emit the report as text instead of a tool call."""
+    if not text:
+        return None
+    m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
+    candidates = [m.group(1)] if m else []
+    candidates.append(text)
+    for cand in candidates:
+        try:
+            obj = json.loads(cand)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if isinstance(obj, dict) and "verdict" in obj:
+            return obj
+    return None
+
+
+def run_agent(cfg, root, rules_text, excluded, verbose):
+    max_turns = int(cfg.get("max_turns", 30))
+    tree = build_tree(root, excluded)
+    system = SYSTEM_TEMPLATE.format(rules=rules_text.strip(), max_turns=max_turns)
+    messages = [
+        {"role": "system", "content": system},
+        {"role": "user", "content":
+            f"Review the Ansible content under '{root}'.\n\n"
+            f"Directory tree:\n{tree}\n\n"
+            f"Begin by exploring with the tools, then call submit_report."},
+    ]
+    tools = ToolExecutor(root, excluded, verbose)
+    turns = 0
+
+    while turns < max_turns:
+        msg = llm_call(cfg, messages, TOOL_SCHEMAS)
+        assistant = {"role": "assistant", "content": msg.get("content")}
+        tool_calls = msg.get("tool_calls")
+        if tool_calls:
+            assistant["tool_calls"] = tool_calls
+        messages.append(assistant)
+
+        if not tool_calls:
+            parsed = try_parse_submit_from_text(msg.get("content") or "")
+            if parsed:
+                return finalize(parsed, root, cfg)
+            messages.append({"role": "user", "content":
+                "You replied without calling any tool. Continue your review, "
+                "or call submit_report if you are done."})
+            turns += 1
+            continue
+
+        for tc in tool_calls:
+            fn = tc.get("function") or {}
+            name = fn.get("name") or ""
+            raw_args = fn.get("arguments") or "{}"
+            try:
+                args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+            except json.JSONDecodeError:
+                messages.append({"role": "tool", "tool_call_id": tc.get("id", ""),
+                                 "content": f"error: tool arguments were not valid JSON: {raw_args[:200]}"})
+                if verbose:
+                    print(f"  [tool] {name} -> invalid args", file=sys.stderr)
+                continue
+            if verbose:
+                print(f"  [tool] {name}({json.dumps(args, ensure_ascii=False)[:160]})", file=sys.stderr)
+
+            if name == "submit_report":
+                return finalize(args, root, cfg)
+            try:
+                result = tools.dispatch(name, args if isinstance(args, dict) else {})
+            except ReviewError as e:
+                result = f"error: {e}"
+            except Exception as e:  # noqa: BLE001 — tool errors must not crash the review
+                result = f"error: {type(e).__name__}: {e}"
+            messages.append({"role": "tool", "tool_call_id": tc.get("id", ""), "content": result})
+        turns += 1
+
+    # Out of turns: one final forced attempt without tools.
+    messages.append({"role": "user", "content":
+        "You have exhausted your turns. You must call submit_report now with your "
+        "best assessment, even if incomplete."})
+    msg = llm_call(cfg, messages, TOOL_SCHEMAS)
+    assistant = {"role": "assistant", "content": msg.get("content")}
+    if msg.get("tool_calls"):
+        assistant["tool_calls"] = msg["tool_calls"]
+        for tc in msg["tool_calls"]:
+            fn = tc.get("function") or {}
+            if fn.get("name") == "submit_report":
+                try:
+                    return finalize(json.loads(fn.get("arguments") or "{}"), root, cfg)
+                except json.JSONDecodeError:
+                    pass
+    parsed = try_parse_submit_from_text(msg.get("content") or "")
+    if parsed:
+        return finalize(parsed, root, cfg)
+    raise ReviewError("agent did not submit a report within max_turns")
+
+
+# --------------------------------------------------------------------------
+# Report finalization & rendering
+# --------------------------------------------------------------------------
+
+SEVERITY_ORDER = {"critical": 0, "warning": 1, "info": 2}
+SEVERITY_COLORS = {"critical": "\033[1;31m", "warning": "\033[1;33m", "info": "\033[1;36m"}
+
+
+def finalize(args, root, cfg):
+    if not isinstance(args, dict):
+        raise ReviewError("submit_report: payload must be an object")
+    verdict = str(args.get("verdict") or "").lower()
+    if verdict not in ("pass", "fail"):
+        raise ReviewError(f"submit_report: verdict must be 'pass' or 'fail', got {args.get('verdict')!r}")
+    findings = args.get("findings") or []
+    if not isinstance(findings, list):
+        raise ReviewError("submit_report: findings must be a list")
+    clean = []
+    for f in findings:
+        if not isinstance(f, dict):
+            continue
+        sev = str(f.get("severity") or "info").lower()
+        if sev not in SEVERITY_ORDER:
+            sev = "info"
+        clean.append({
+            "severity": sev,
+            "rule": str(f.get("rule") or ""),
+            "file": str(f.get("file") or ""),
+            "line": f.get("line") if isinstance(f.get("line"), int) else None,
+            "message": str(f.get("message") or ""),
+        })
+    clean.sort(key=lambda f: (SEVERITY_ORDER[f["severity"]], f["file"], f["line"] or 0))
+    score = args.get("score")
+    try:
+        score = int(score) if score is not None else None
+        if score is not None:
+            score = max(0, min(100, score))
+    except (TypeError, ValueError):
+        score = None
+    return {
+        "verdict": verdict,
+        "score": score,
+        "summary": str(args.get("summary") or "").strip(),
+        "findings": clean,
+        "root": str(root),
+        "model": cfg.get("model"),
+        "endpoint": cfg.get("endpoint"),
+        "reviewed_at": time.strftime("%Y-%m-%d %H:%M:%S %z"),
+    }
+
+
+def render_report(report, use_color):
+    c = {
+        "red": "\033[1;31m", "green": "\033[1;32m", "yellow": "\033[1;33m",
+        "cyan": "\033[1;36m", "dim": "\033[2m", "bold": "\033[1m", "reset": "\033[0m",
+    } if use_color else {k: "" for k in ("red", "green", "yellow", "cyan", "dim", "bold", "reset")}
+
+    verdict = report["verdict"]
+    v_color = c["green"] if verdict == "pass" else c["red"]
+    width = 64
+    out = []
+    out.append(c["dim"] + "=" * width + c["reset"])
+    out.append(f"{c['bold']}Ansible Playbook Review{c['reset']}")
+    out.append(f"  root:   {report['root']}")
+    out.append(f"  model:  {report['model']} @ {report['endpoint']}")
+    out.append(f"  time:   {report['reviewed_at']}")
+    out.append(c["dim"] + "=" * width + c["reset"])
+    out.append("")
+    score = f"  (score {report['score']}/100)" if report["score"] is not None else ""
+    out.append(f"VERDICT: {v_color}{verdict.upper()}{c['reset']}{score}")
+    out.append("")
+
+    findings = report["findings"]
+    if findings:
+        out.append(f"Findings ({len(findings)}):")
+        for f in findings:
+            sev = f["severity"]
+            col = SEVERITY_COLORS.get(sev, "") if use_color else ""
+            loc = f["file"] or "?"
+            if f["line"]:
+                loc += f":{f['line']}"
+            rule = f" [{f['rule']}]" if f["rule"] else ""
+            out.append(f"  {col}[{sev}]{c['reset'] if use_color else ''} {loc}{rule} — {f['message']}")
+        out.append("")
+    else:
+        out.append("Findings: none")
+        out.append("")
+
+    if report["summary"]:
+        out.append("Summary:")
+        for line in report["summary"].splitlines():
+            out.append(f"  {line}")
+        out.append("")
+    return "\n".join(out)
+
+
+def write_json(report, path):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(report, f, indent=2, ensure_ascii=False)
+
+
+def write_markdown(report, path):
+    lines = [
+        "# Ansible Playbook Review",
+        "",
+        f"- **Root:** `{report['root']}`",
+        f"- **Model:** `{report['model']}` @ `{report['endpoint']}`",
+        f"- **Time:** {report['reviewed_at']}",
+        f"- **Verdict:** {'PASS' if report['verdict'] == 'pass' else 'FAIL'}"
+        + (f" (score {report['score']}/100)" if report["score"] is not None else ""),
+        "",
+    ]
+    if report["findings"]:
+        lines.append("## Findings")
+        lines.append("")
+        lines.append("| Severity | Rule | Location | Message |")
+        lines.append("|---|---|---|---|")
+        for f in report["findings"]:
+            loc = f["file"] or "?"
+            if f["line"]:
+                loc += f":{f['line']}"
+            lines.append(f"| {f['severity']} | {f['rule'] or '-'} | `{loc}` | {f['message']} |")
+        lines.append("")
+    if report["summary"]:
+        lines.append("## Summary")
+        lines.append("")
+        lines.append(report["summary"])
+        lines.append("")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+
+
+# --------------------------------------------------------------------------
+# --init
+# --------------------------------------------------------------------------
+
+INIT_CONFIG = """\
+# ansible-review configuration
+model: gpt-5.2
+endpoint: https://api.openai.com/v1
+# Provide the key inline, or via an environment variable (recommended):
+# api_key: sk-...
+api_key_env: OPENAI_API_KEY
+
+rules: rules.md
+max_turns: 30
+temperature: 0.2
+timeout: 120
+retries: 2
+
+# Optional: extra glob patterns to exclude from the review (relative paths or file names)
+# exclude:
+#   - "inventory/*secret*"
+"""
+
+
+def do_init(force=False):
+    written = []
+    cfg_path = Path("ansible-review.yaml")
+    rules_path = Path("rules.md")
+    if cfg_path.exists() and not force:
+        print(f"skip: {cfg_path} already exists (use --force to overwrite)")
+    else:
+        cfg_path.write_text(INIT_CONFIG, encoding="utf-8")
+        written.append(str(cfg_path))
+    if rules_path.exists() and not force:
+        print(f"skip: {rules_path} already exists (use --force to overwrite)")
+    else:
+        rules_path.write_text(DEFAULT_RULES, encoding="utf-8")
+        written.append(str(rules_path))
+    if written:
+        print("wrote: " + ", ".join(written))
+        print("Edit the config (model/endpoint/key) and rules.md, then run: ansible-review")
+    return 0
+
+
+# --------------------------------------------------------------------------
+# Main
+# --------------------------------------------------------------------------
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        prog="ansible-review",
+        description="LLM-powered cleanliness review for Ansible playbooks. "
+                    "Exit code: 0=pass, 1=fail, 2=error.",
+    )
+    ap.add_argument("--config", help="config file (default: ./ansible-review.yaml)")
+    ap.add_argument("--path", default=".", help="ansible root to review (default: cwd)")
+    ap.add_argument("--init", action="store_true", help="write a starter config + rules.md and exit")
+    ap.add_argument("--force", action="store_true", help="with --init: overwrite existing files")
+    ap.add_argument("--json", dest="json_out", help="also write the report as JSON to this file")
+    ap.add_argument("--markdown", dest="md_out", help="also write the report as Markdown to this file")
+    ap.add_argument("--verbose", action="store_true", help="print tool calls to stderr")
+    ap.add_argument("--no-color", action="store_true", help="disable ANSI colors")
+    ap.add_argument("--version", action="version", version=f"ansible-review {VERSION}")
+    args = ap.parse_args(argv)
+
+    if args.init:
+        return do_init(force=args.force)
+
+    try:
+        cfg_path = find_config(args.config)
+        cfg = load_config(cfg_path)
+        rules_path, rules_text = load_rules(cfg_path, cfg)
+        root = Path(args.path).resolve()
+        if not root.is_dir():
+            raise ReviewError(f"not a directory: {args.path}")
+        excluded = make_excluder(cfg)
+        use_color = sys.stdout.isatty() and not args.no_color and not os.environ.get("NO_COLOR")
+
+        if args.verbose:
+            print(f"[ansible-review] root={root} config={cfg_path} rules={rules_path}", file=sys.stderr)
+
+        report = run_agent(cfg, root, rules_text, excluded, args.verbose)
+        print(render_report(report, use_color))
+
+        if args.json_out:
+            write_json(report, args.json_out)
+            print(f"\n[json] wrote {args.json_out}", file=sys.stderr)
+        if args.md_out:
+            write_markdown(report, args.md_out)
+            print(f"[markdown] wrote {args.md_out}", file=sys.stderr)
+
+        return 0 if report["verdict"] == "pass" else 1
+    except ReviewError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
