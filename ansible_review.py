@@ -35,6 +35,10 @@ from pathlib import Path
 
 VERSION = "0.1.0"
 
+# Minimum score (0-100) required for a "pass" verdict. Configurable via the
+# `pass_score` config key or the --pass-score flag.
+DEFAULT_PASS_SCORE = 70
+
 # --------------------------------------------------------------------------
 # Errors
 # --------------------------------------------------------------------------
@@ -304,6 +308,20 @@ def resolve_api_key(cfg):
             raise ReviewError(f"api_key_env '{env}' is not set in the environment")
         return value
     raise ReviewError("config must define 'api_key' or 'api_key_env'")
+
+
+def resolve_pass_score(cfg):
+    """Minimum score (0-100) required for a 'pass' verdict."""
+    raw = cfg.get("pass_score", DEFAULT_PASS_SCORE)
+    if raw is None:
+        return DEFAULT_PASS_SCORE
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise ReviewError(f"config: 'pass_score' must be an integer 0-100, got {raw!r}")
+    if not 0 <= value <= 100:
+        raise ReviewError(f"config: 'pass_score' must be between 0 and 100, got {value}")
+    return value
 
 
 # --------------------------------------------------------------------------
@@ -978,6 +996,8 @@ submit_report(verdict: "pass"|"fail", score: 0-100, summary: string,
 
 verdict is "pass" only if there are no critical findings and at most one warning.
 Any critical finding, or many warnings, means "fail".
+The harness gates the final verdict on your score: the playbook passes only if
+score >= {pass_score}. Calibrate the score accordingly.
 """
 
 
@@ -1000,7 +1020,8 @@ def try_parse_submit_from_text(text):
 
 def run_agent(cfg, root, rules_text, excluded, tree, progress, dump_path=None, stats=None):
     max_turns = int(cfg.get("max_turns", 30))
-    system = SYSTEM_TEMPLATE.format(rules=rules_text.strip(), max_turns=max_turns)
+    system = SYSTEM_TEMPLATE.format(rules=rules_text.strip(), max_turns=max_turns,
+                                    pass_score=resolve_pass_score(cfg))
     messages = [
         {"role": "system", "content": system},
         {"role": "user", "content":
@@ -1160,6 +1181,27 @@ def finalize(args, root, cfg):
     }
 
 
+def apply_pass_score(report, threshold):
+    """Recompute the verdict from the score against the passing threshold.
+
+    Returns (report, note). `note` is a human-readable string when the score
+    gate changed the model's verdict, else None. If the model gave no score we
+    cannot gate on it, so the model's verdict stands.
+    """
+    score = report.get("score")
+    model_verdict = report.get("verdict")
+    if score is None:
+        return report, None
+    gated = "pass" if score >= threshold else "fail"
+    if gated == model_verdict:
+        return report, None
+    report = dict(report)
+    report["verdict"] = gated
+    note = (f"verdict '{model_verdict}' -> '{gated}' "
+            f"(score {score}/100 vs pass_score {threshold})")
+    return report, note
+
+
 def render_report(report, use_color):
     c = {
         "red": "\033[1;31m", "green": "\033[1;32m", "yellow": "\033[1;33m",
@@ -1259,6 +1301,9 @@ temperature: 0.2
 timeout: 120
 retries: 2
 
+# Minimum score (0-100) required for a "pass" verdict
+pass_score: 70
+
 # Optional: extra glob patterns to exclude from the review (relative paths or file names)
 # exclude:
 #   - "inventory/*secret*"
@@ -1322,6 +1367,11 @@ def main(argv=None):
         help="test the configured LLM endpoint (connectivity, auth, model) and exit; "
              "0=endpoint OK, 2=test failed",
     )
+    ap.add_argument(
+        "--pass-score", dest="pass_score", type=int, metavar="0-100",
+        help="minimum score required for a 'pass' verdict (overrides the "
+             "config's pass_score; default 70)",
+    )
     ap.add_argument("--version", action="version", version=f"ansible-review {VERSION}")
     args = ap.parse_args(argv)
 
@@ -1341,6 +1391,14 @@ def main(argv=None):
             print(render_test_report(result, use_color))
             return 0 if result["ok"] else 2
 
+        # Resolve the effective passing-score threshold (CLI flag overrides config).
+        pass_threshold = resolve_pass_score(cfg)
+        if args.pass_score is not None:
+            if not 0 <= args.pass_score <= 100:
+                raise ReviewError(f"--pass-score must be between 0 and 100, got {args.pass_score}")
+            pass_threshold = args.pass_score
+        cfg["pass_score"] = pass_threshold  # keep the system prompt in sync
+
         rules_path, rules_text = load_rules(cfg_path, cfg)
         root = Path(args.path).resolve()
         if not root.is_dir():
@@ -1355,6 +1413,7 @@ def main(argv=None):
             f"model:  {cfg.get('model') or '(unset)'} @ {cfg.get('endpoint') or '(unset)'}",
             f"budget: max_turns={cfg.get('max_turns', 30)} "
             f"timeout={cfg.get('timeout', 120)}s retries={cfg.get('retries', 2)}",
+            f"pass:   score >= {pass_threshold}",
         ])
         progress.phase(1, 3, "Prepare")
         # Count top-level rule ids only ('- ID: ...'), not indented sub-bullets.
@@ -1367,6 +1426,11 @@ def main(argv=None):
         stats = {"completion_tokens": 0, "prompt_tokens": 0, "llm_time": 0.0, "calls": 0}
         report = run_agent(cfg, root, rules_text, excluded, tree, progress,
                            dump_path=args.dump_messages, stats=stats)
+
+        # Gate the verdict on the configured passing score.
+        report, gate_note = apply_pass_score(report, pass_threshold)
+        if gate_note:
+            progress.note(gate_note)
 
         progress.phase(3, 3, "Finalize report")
         print(render_report(report, use_color))

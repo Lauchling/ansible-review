@@ -43,12 +43,21 @@ max_turns: 30
 temperature: 0.2
 timeout: 120
 retries: 2
+pass_score: 70                        # minimum score (0-100) for a "pass" verdict
 # exclude:
 #   - "inventory/*secret*"
 ```
 
 The endpoint must speak the OpenAI `/chat/completions` protocol (OpenAI,
 OpenRouter, vLLM, Ollama, an internal corporate gateway, etc.).
+
+## Verdict & passing score
+
+The model returns a `verdict` and a 0-100 `score`. The harness gates the final
+verdict on the score: the playbook **passes only if `score >= pass_score`**
+(default `70`), regardless of the verdict the model picked. So a model that
+says "pass" but scores below the threshold still exits `1`. Override the
+threshold per-run with `--pass-score`.
 
 ## Rules (`rules.md`)
 
@@ -79,7 +88,7 @@ rules unless you provide your own.
 ```
 ansible-review [--config FILE] [--path DIR] [--init] [--force]
                [--json FILE] [--markdown FILE] [--verbose] [--no-color]
-               [--dump-messages FILE] [--test]
+               [--dump-messages FILE] [--test] [--pass-score 0-100]
 ```
 
 - `--config` — config file. Default lookup order: `ansible-review.yaml` /
@@ -98,6 +107,8 @@ ansible-review [--config FILE] [--path DIR] [--init] [--force]
   for debugging; written even if the review errors out
 - `--test` — test the configured LLM endpoint and exit without running a
   review (see below)
+- `--pass-score 0-100` — minimum score required for a `pass` verdict; overrides
+  the config's `pass_score` for this run (default `70`)
 
 ## Testing the endpoint (`--test`)
 
@@ -191,5 +202,7 @@ truncated at ~24KB.
   scenarios.
 - `python3 tests/test_fallback.py` covers the config/rules fallback lookup and
   the local+repo rules merge.
+- `python3 tests/test_pass_score.py` covers the configurable passing-score
+  verdict gate (config value, `--pass-score` override, and exit codes).
 
 No live API or network access needed.

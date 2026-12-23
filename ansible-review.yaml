@@ -34,3 +34,6 @@ max_turns: 30
 temperature: 0.2
 timeout: 120
 retries: 2
+
+# Minimum score (0-100) required for a "pass" verdict
+pass_score: 70
