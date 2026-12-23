@@ -67,7 +67,8 @@ ansible-review [--config FILE] [--path DIR] [--init] [--force]
 - `--config` — config file (default: `./ansible-review.yaml`, then
   `~/.config/ansible-review/config.yaml`)
 - `--path` — ansible root to review (default: cwd)
-- `--init` / `--force` — write a starter config + rules; `--force` overwrites
+- `--init` / `--force` — write a starter config and copy the repo's `rules.md`
+  into the current directory; `--force` overwrites
 - `--json` / `--markdown` — also write a machine-readable report
 - `--verbose` — extra detail on stderr (full tool arguments, result previews,
   and the model's reasoning text each turn)
