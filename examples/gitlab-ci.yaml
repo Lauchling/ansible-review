@@ -40,10 +40,16 @@ variables:
   RULES_REPO_REF: "main"
   RULES_FILE: "rules.md"
 
-  # --- Non-secret LLM configuration -------------------------------------------
-  LLM_ENDPOINT: "https://api.openai.com/v1"
-  LLM_MODEL: "gpt-5.2"
-  PASS_SCORE: "70"
+  # --- Tool configuration: the exact env-var names ansible-review reads ------
+  # These are plain environment variables and win over any config file
+  # (priority env > local config > global config). The API key itself is
+  # exported at runtime from Conjur as ANSIBLE_REVIEW_API_KEY (see script).
+  ANSIBLE_REVIEW_ENDPOINT: "https://api.openai.com/v1"
+  ANSIBLE_REVIEW_MODEL: "gpt-5.2"
+  ANSIBLE_REVIEW_PASS_SCORE: "70"
+  # Rules are cloned to /tmp/ansible-rules in the script below; GitLab expands
+  # $RULES_FILE here so the tool is pointed at the right file.
+  ANSIBLE_REVIEW_RULES: "/tmp/ansible-rules/$RULES_FILE"
 
   # --- CyberArk Conjur --------------------------------------------------------
   # Name of the Conjur secret holding the LLM API key.
@@ -94,7 +100,7 @@ ansible-review:
             echo "ERROR: empty token from Conjur for '$GIT_TOKEN_SECRET'." >&2
             return 1
           fi
-          url="$(printf '%s' "$url" | sed -E 's#^https://#https://oauth2:***@#')"
+          url="$(printf '%s' "$url" | sed -E "s#^https://#https://oauth2:${token}@#")"
         fi
         git clone --depth 1 --branch "$ref" "$url" "$dest"
       }
@@ -108,27 +114,21 @@ ansible-review:
         echo "ERROR: '$RULES_FILE' not found in '$RULES_REPO_URL' (ref '$RULES_REPO_REF')." >&2
         exit 1
       fi
-    # 3. Fetch secrets from CyberArk Conjur.
-    #    The key is exported into the environment and referenced via
-    #    ANSIBLE_REVIEW_API_KEY_ENV, so it is never written to any file.
+    # 3. Fetch the LLM API key from CyberArk Conjur and export it under the
+    #    exact name the tool reads (ANSIBLE_REVIEW_API_KEY). The secret lives
+    #    only in the process environment — it is never written to any file.
+    #    All other config arrives via the ANSIBLE_REVIEW_* variables defined in
+    #    the top-level `variables:` block, so no config file is written and no
+    #    intermediate assignments are needed. Priority is env > local config >
+    #    global config; the bundled config next to the script is only a fallback
+    #    base that these environment variables win against.
     - |
-      LLM_API_KEY="$($CONJUR_GET_CMD "$CONJUR_API_KEY_SECRET")"
-      if [ -z "$LLM_API_KEY" ]; then
+      export ANSIBLE_REVIEW_API_KEY="$($CONJUR_GET_CMD "$CONJUR_API_KEY_SECRET")"
+      if [ -z "$ANSIBLE_REVIEW_API_KEY" ]; then
         echo "ERROR: '$CONJUR_GET_CMD' returned an empty value for '$CONJUR_API_KEY_SECRET'." >&2
         exit 1
       fi
-      export LLM_API_KEY
-    # 4. Configure the tool entirely through environment variables — no config
-    #    file is written. Priority is env > local config > global config, and the
-    #    bundled config next to the script is only a fallback base that these
-    #    overrides win against.
-    - |
-      export ANSIBLE_REVIEW_MODEL="$LLM_MODEL"
-      export ANSIBLE_REVIEW_ENDPOINT="$LLM_ENDPOINT"
-      export ANSIBLE_REVIEW_API_KEY_ENV="LLM_API_KEY"
-      export ANSIBLE_REVIEW_RULES="/tmp/ansible-rules/$RULES_FILE"
-      export ANSIBLE_REVIEW_PASS_SCORE="$PASS_SCORE"
-    # 5. Run the review. Exit code: 0 = pass, 1 = fail, 2 = error.
+    # 4. Run the review. Exit code: 0 = pass, 1 = fail, 2 = error.
     - >-
       python /opt/ansible-review/ansible_review.py
       --path "$REVIEW_PATH"
