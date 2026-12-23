@@ -1586,7 +1586,7 @@ SEVERITY_COLORS = {"critical": "\033[1;31m", "warning": "\033[1;33m", "info": "\
 def finalize(args, root, cfg):
     if not isinstance(args, dict):
         raise ReviewError("submit_report: payload must be an object")
-    verdict = str(args.get("verdict") or "").lower()
+    verdict = str(args.get("verdict") or "").strip().lower()
     if verdict not in ("pass", "fail"):
         raise ReviewError(f"submit_report: verdict must be 'pass' or 'fail', got {args.get('verdict')!r}")
     findings = args.get("findings") or []
