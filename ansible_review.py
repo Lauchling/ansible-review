@@ -818,6 +818,76 @@ def _as_token_count(value):
     return 0
 
 
+# Retry/backoff policy for transient endpoint failures (HTTP 429 rate limits
+# and 5xx server errors). Shared by llm_call and probe_endpoint so both honor
+# the same bounded exponential backoff and Retry-After handling.
+
+RETRY_BACKOFF_BASE = 2.0   # seconds; the first retry waits this long
+RETRY_BACKOFF_MAX = 30.0   # seconds; ceiling for the exponential growth
+
+
+def _retry_after_seconds(headers):
+    """Parse a Retry-After header into positive seconds, or None.
+
+    Handles both the delta-seconds form ("120") and the HTTP-date form
+    ("Wed, 21 Oct 2026 07:28:00 GMT"). A missing, unparsable, or non-positive
+    value yields None so the caller falls back to exponential backoff.
+    """
+    if headers is None:
+        return None
+    raw = None
+    try:
+        raw = headers.get("Retry-After")
+    except Exception:
+        raw = None
+    if raw is None:
+        # Header names are case-insensitive; scan as a fallback for odd maps.
+        try:
+            items = list(headers.items())
+        except Exception:
+            items = []
+        for k, v in items:
+            if str(k).lower() == "retry-after":
+                raw = v
+                break
+    if raw is None:
+        return None
+    raw = str(raw).strip()
+    if not raw:
+        return None
+    try:
+        secs = float(raw)
+    except ValueError:
+        secs = None
+    if secs is not None:
+        # Negative, zero, NaN or inf values are not a valid wait; ignore them.
+        return secs if secs > 0 and math.isfinite(secs) else None
+    # HTTP-date form: express the wait as a delay relative to now.
+    try:
+        import datetime as _dt
+        from email.utils import parsedate_to_datetime
+        when = parsedate_to_datetime(raw)
+        if when is None:
+            return None
+        now = _dt.datetime.now(when.tzinfo) if when.tzinfo else _dt.datetime.now()
+        delta = (when - now).total_seconds()
+        return delta if delta > 0 else None
+    except Exception:
+        return None
+
+
+def _backoff_delay(attempt, retry_after=None):
+    """Seconds to wait before the retry that follows 0-based ``attempt``.
+
+    A positive ``retry_after`` is honored verbatim; otherwise use bounded
+    exponential backoff: RETRY_BACKOFF_BASE * 2**attempt, capped at
+    RETRY_BACKOFF_MAX.
+    """
+    if retry_after is not None and retry_after > 0:
+        return retry_after
+    return min(RETRY_BACKOFF_BASE * (2 ** attempt), RETRY_BACKOFF_MAX)
+
+
 def llm_call(cfg, messages, tools, progress=None, stats=None):
     endpoint = str(cfg.get("endpoint") or "").rstrip("/")
     if not endpoint:
@@ -876,12 +946,20 @@ def llm_call(cfg, messages, tools, progress=None, stats=None):
             except Exception:
                 pass
             last_err = f"HTTP {e.code}: {detail}"
-            if e.code >= 500 and attempt < retries:
-                delay = 2 * (attempt + 1)
+            if e.code == 429 and attempt < retries:
+                delay = _backoff_delay(attempt, _retry_after_seconds(e.headers))
                 if progress:
-                    progress.warn(f"LLM request failed ({last_err}) — retry {attempt + 1}/{retries} in {delay}s")
+                    progress.warn(f"LLM request rate-limited (HTTP 429) — retry {attempt + 1}/{retries} in {delay:g}s")
                 time.sleep(delay)
                 continue
+            if e.code >= 500 and attempt < retries:
+                delay = _backoff_delay(attempt)
+                if progress:
+                    progress.warn(f"LLM request failed ({last_err}) — retry {attempt + 1}/{retries} in {delay:g}s")
+                time.sleep(delay)
+                continue
+            if e.code == 429:
+                raise ReviewError(f"LLM request rate-limited — {last_err}")
             raise ReviewError(f"LLM request failed — {last_err}")
         except urllib.error.URLError as e:
             last_err = f"network error: {e.reason}"
@@ -925,7 +1003,7 @@ def probe_endpoint(cfg, api_key):
 
     Returns (ok, detail, kind). ``kind`` is None on success, otherwise one of
     'connectivity', 'auth', 'model', 'protocol', 'server'. Transient errors
-    (5xx, network, timeout) are retried like llm_call does.
+    (429 rate-limit, 5xx, network, timeout) are retried like llm_call does.
     """
     endpoint = str(cfg.get("endpoint") or "").rstrip("/")
     model = str(cfg.get("model") or "")
@@ -965,6 +1043,12 @@ def probe_endpoint(cfg, api_key):
                 pass
             if e.code in (401, 403):
                 return False, f"HTTP {e.code} — authentication rejected: {detail}", "auth"
+            if e.code == 429:
+                if attempt < retries:
+                    last_detail = "HTTP 429: rate limited"
+                    time.sleep(_backoff_delay(attempt, _retry_after_seconds(e.headers)))
+                    continue
+                return False, f"HTTP 429 — rate limited: {detail}", "server"
             low = detail.lower()
             if "model" in low and any(
                 w in low for w in ("not found", "does not exist", "unknown", "not supported", "invalid")
@@ -977,7 +1061,7 @@ def probe_endpoint(cfg, api_key):
                 ), "protocol"
             if e.code >= 500 and attempt < retries:
                 last_detail = f"HTTP {e.code}: {detail}"
-                time.sleep(2 * (attempt + 1))
+                time.sleep(_backoff_delay(attempt))
                 continue
             return False, f"HTTP {e.code}: {detail}", "server"
         except urllib.error.URLError as e:

@@ -43,7 +43,7 @@ rules: rules.md
 max_turns: 30
 temperature: 0.2
 timeout: 120
-retries: 2
+retries: 2                           # retries for transient failures (429/5xx/network/timeout); exponential backoff
 pass_score: 70                        # minimum score (0-100) for a "pass" verdict
 # exclude:
 #   - "inventory/*secret*"
@@ -133,8 +133,10 @@ It sends a single minimal `/chat/completions` probe and reports three checks:
 **model** (the configured model responds). Exit code `0` when all checks
 pass, `2` on any failure (bad config, unreachable endpoint, rejected key,
 unknown model, non-OpenAI-compatible response). The probe honors `timeout`
-and `retries` from the config, so transient 5xx/network errors are retried
-like in a real run.
+and `retries` from the config, so transient failures — HTTP 429 rate limits,
+5xx, network errors, and timeouts — are retried like in a real run. A 429 is
+retried with bounded exponential backoff (2s, 4s, 8s, … capped at 30s) and a
+`Retry-After` header, when present, is honored verbatim.
 
 ## Debugging the model (reasoning + message dump)
 
