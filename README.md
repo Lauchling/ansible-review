@@ -141,13 +141,15 @@ a long review is never opaque:
 [ 41.8s] → submit_report verdict=fail findings=5
 [ 41.8s] ✓ submit_report received (5 findings) — finalizing
 [ 41.8s] ── Phase 3/3 · Finalize report ────────────────
-[ 41.9s] ✓ done — verdict FAIL score 55/100 · 5 findings (1 critical, 3 warnings, 1 info) · elapsed 42s
+[ 41.9s] ✓ done — verdict FAIL score 55/100 · 5 findings (1 critical, 3 warnings, 1 info) · elapsed 42s · 23.5 tok/s
 ```
 
 Each line is stamped with the elapsed time. Phases, the turn counter, every
 tool call (with its arguments and outcome), retry backoffs, and the final
 verdict summary are all announced. Tool failures (`✗`) and anomalies (`!`)
-are highlighted; `--verbose` adds the raw arguments and result previews.
+are highlighted; `--verbose` adds the raw arguments and result previews. The
+final line reports the model's generation throughput (tok/s) when the endpoint
+returns token usage.
 
 ## How it works
 

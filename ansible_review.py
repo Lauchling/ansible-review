@@ -458,7 +458,7 @@ def build_tree(root, excluded, max_entries=400):
 # LLM client (OpenAI-compatible /chat/completions)
 # --------------------------------------------------------------------------
 
-def llm_call(cfg, messages, tools, progress=None):
+def llm_call(cfg, messages, tools, progress=None, stats=None):
     endpoint = str(cfg.get("endpoint") or "").rstrip("/")
     if not endpoint:
         raise ReviewError("config: 'endpoint' is required")
@@ -484,12 +484,20 @@ def llm_call(cfg, messages, tools, progress=None):
     last_err = None
     for attempt in range(retries + 1):
         try:
+            started = time.monotonic()
             req = urllib.request.Request(url, data=data, headers=headers, method="POST")
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 payload = json.loads(resp.read().decode("utf-8"))
+            elapsed = time.monotonic() - started
             msg = payload["choices"][0]["message"]
             if not isinstance(msg, dict):
                 raise ReviewError("LLM returned an unexpected response shape")
+            if stats is not None:
+                usage = payload.get("usage") or {}
+                stats["completion_tokens"] += int(usage.get("completion_tokens") or 0)
+                stats["prompt_tokens"] += int(usage.get("prompt_tokens") or 0)
+                stats["llm_time"] += elapsed
+                stats["calls"] += 1
             return msg
         except urllib.error.HTTPError as e:
             detail = ""
@@ -903,7 +911,7 @@ def try_parse_submit_from_text(text):
     return None
 
 
-def run_agent(cfg, root, rules_text, excluded, tree, progress, dump_path=None):
+def run_agent(cfg, root, rules_text, excluded, tree, progress, dump_path=None, stats=None):
     max_turns = int(cfg.get("max_turns", 30))
     system = SYSTEM_TEMPLATE.format(rules=rules_text.strip(), max_turns=max_turns)
     messages = [
@@ -929,7 +937,7 @@ def run_agent(cfg, root, rules_text, excluded, tree, progress, dump_path=None):
     try:
         while turns < max_turns:
             progress.turn(turns + 1, max_turns)
-            msg = llm_call(cfg, messages, TOOL_SCHEMAS, progress)
+            msg = llm_call(cfg, messages, TOOL_SCHEMAS, progress, stats=stats)
             assistant = {"role": "assistant", "content": msg.get("content")}
             tool_calls = msg.get("tool_calls")
             if tool_calls:
@@ -993,7 +1001,7 @@ def run_agent(cfg, root, rules_text, excluded, tree, progress, dump_path=None):
         messages.append({"role": "user", "content":
             "You have exhausted your turns. You must call submit_report now with your "
             "best assessment, even if incomplete."})
-        msg = llm_call(cfg, messages, TOOL_SCHEMAS, progress)
+        msg = llm_call(cfg, messages, TOOL_SCHEMAS, progress, stats=stats)
         assistant = {"role": "assistant", "content": msg.get("content")}
         if msg.get("tool_calls"):
             assistant["tool_calls"] = msg["tool_calls"]
@@ -1261,8 +1269,9 @@ def main(argv=None):
         progress.note(f"directory tree: {len(tree.splitlines())} entries")
 
         progress.phase(2, 3, "Review playbook")
+        stats = {"completion_tokens": 0, "prompt_tokens": 0, "llm_time": 0.0, "calls": 0}
         report = run_agent(cfg, root, rules_text, excluded, tree, progress,
-                           dump_path=args.dump_messages)
+                           dump_path=args.dump_messages, stats=stats)
 
         progress.phase(3, 3, "Finalize report")
         print(render_report(report, use_color))
@@ -1278,11 +1287,14 @@ def main(argv=None):
         for f in report["findings"]:
             counts[f["severity"]] += 1
         score = f" score {report['score']}/100" if report["score"] is not None else ""
+        throughput = ""
+        if stats["llm_time"] > 0 and stats["completion_tokens"] > 0:
+            throughput = f" · {stats['completion_tokens'] / stats['llm_time']:.1f} tok/s"
         progress.ok(
             f"done — verdict {report['verdict'].upper()}{score} · "
             f"{len(report['findings'])} findings "
             f"({counts['critical']} critical, {counts['warning']} warnings, {counts['info']} info) · "
-            f"elapsed {human_duration(time.time() - progress.t0)}"
+            f"elapsed {human_duration(time.time() - progress.t0)}{throughput}"
         )
 
         return 0 if report["verdict"] == "pass" else 1
