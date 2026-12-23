@@ -213,6 +213,12 @@ symlinks: each link is listed with its raw target (`name -> target`, marked
 `(broken)` when unresolvable), so nothing outside the review root can leak
 into the tree, and symlink cycles cannot hang the walk.
 
+The `exclude` patterns from the config are enforced on every read: files under
+an excluded path are never returned by `read_file`, `list_dir`, or
+`search_files`. Exclusions are evaluated against the fully resolved,
+root-relative path, so a symlink alias or an internal `..` segment cannot be
+used to read around them.
+
 ## Tests
 
 - `python3 tests/test_logging.py` drives the real tool against a scripted mock
@@ -236,5 +242,8 @@ into the tree, and symlink cycles cannot hang the walk.
   parser: the complete README configuration example parses to clean values
   with PyYAML imports blocked, inline comments are stripped, `#` inside
   quoted scalars survives, and comment-only lines are skipped.
+- `python3 tests/test_excludes.py` covers exclude-rule enforcement on reads:
+  direct excluded reads, nested paths, internal `..` segments, and file and
+  directory symlink aliases — excluded content is never returned.
 
 No live API or network access needed.
