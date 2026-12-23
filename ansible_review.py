@@ -25,6 +25,7 @@ Usage:
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -45,6 +46,11 @@ DEFAULT_PASS_SCORE = 70
 
 class ReviewError(Exception):
     """Fatal error -> exit code 2."""
+
+
+def _one_line(text):
+    """Collapse a (possibly multi-line) message into one line for concise stderr output."""
+    return " ".join(str(text).split())
 
 
 # --------------------------------------------------------------------------
@@ -294,12 +300,28 @@ def _mini_yaml(text):
     return value
 
 
+def _read_text(path, what):
+    """Read a text file, translating I/O and decode failures into ReviewError."""
+    try:
+        return Path(path).read_text(encoding="utf-8")
+    except OSError as e:
+        raise ReviewError(f"cannot read {what} {path}: {e}")
+    except UnicodeDecodeError as e:
+        raise ReviewError(f"{what} {path} is not valid UTF-8: {_one_line(e)}")
+
+
 def load_config(path):
-    text = Path(path).read_text(encoding="utf-8")
+    text = _read_text(path, "config file")
     try:
         import yaml  # type: ignore
-        cfg = yaml.safe_load(text)
     except ImportError:
+        yaml = None
+    if yaml is not None:
+        try:
+            cfg = yaml.safe_load(text)
+        except yaml.YAMLError as e:
+            raise ReviewError(f"config {path}: invalid YAML — {_one_line(e)}")
+    else:
         cfg = _mini_yaml(text)
     if not isinstance(cfg, dict):
         raise ReviewError(f"config {path}: top level must be a mapping")
@@ -366,6 +388,78 @@ def resolve_pass_score(cfg):
     if not 0 <= value <= 100:
         raise ReviewError(f"config: 'pass_score' must be between 0 and 100, got {value}")
     return value
+
+
+def _config_int(cfg, key, default, minimum=None, maximum=None):
+    """Read an integer config value; reject bools, non-numeric strings, fractional floats.
+
+    Numeric strings ("2") and integral floats (2.0) are accepted for convenience;
+    anything else raises ReviewError so the CLI exits 2 with a clear message
+    instead of a traceback.
+    """
+    raw = cfg.get(key, default)
+    if raw is None:
+        raw = default
+    if isinstance(raw, bool):
+        raise ReviewError(f"config: '{key}' must be an integer, got {raw!r}")
+    if isinstance(raw, int):
+        value = raw
+    elif isinstance(raw, float):
+        if not raw.is_integer():
+            raise ReviewError(f"config: '{key}' must be an integer, got {raw!r}")
+        value = int(raw)
+    elif isinstance(raw, str):
+        try:
+            value = int(raw.strip())
+        except ValueError:
+            raise ReviewError(f"config: '{key}' must be an integer, got {raw!r}")
+    else:
+        raise ReviewError(f"config: '{key}' must be an integer, got {raw!r}")
+    if minimum is not None and value < minimum:
+        raise ReviewError(f"config: '{key}' must be >= {minimum}, got {value}")
+    if maximum is not None and value > maximum:
+        raise ReviewError(f"config: '{key}' must be <= {maximum}, got {value}")
+    return value
+
+
+def _config_float(cfg, key, default, minimum=None, maximum=None, positive=False):
+    """Read a numeric config value; reject bools, non-numerics, NaN/inf."""
+    raw = cfg.get(key, default)
+    if raw is None:
+        raw = default
+    if isinstance(raw, bool):
+        raise ReviewError(f"config: '{key}' must be a number, got {raw!r}")
+    if isinstance(raw, (int, float)):
+        value = float(raw)
+    elif isinstance(raw, str):
+        try:
+            value = float(raw.strip())
+        except ValueError:
+            raise ReviewError(f"config: '{key}' must be a number, got {raw!r}")
+    else:
+        raise ReviewError(f"config: '{key}' must be a number, got {raw!r}")
+    if not math.isfinite(value):
+        raise ReviewError(f"config: '{key}' must be a finite number, got {raw!r}")
+    if positive and value <= 0:
+        raise ReviewError(f"config: '{key}' must be > 0, got {raw!r}")
+    if minimum is not None and value < minimum:
+        raise ReviewError(f"config: '{key}' must be >= {minimum}, got {value}")
+    if maximum is not None and value > maximum:
+        raise ReviewError(f"config: '{key}' must be <= {maximum}, got {value}")
+    return value
+
+
+def validate_config(cfg):
+    """Fail fast on invalid numeric config before any I/O or network work.
+
+    Each value is re-checked at its point of use (llm_call, probe_endpoint,
+    run_agent), so this exists to surface config errors immediately with a
+    clear message rather than a traceback mid-run.
+    """
+    _config_int(cfg, "max_turns", 30, minimum=0)
+    _config_float(cfg, "temperature", 0.2, minimum=0)
+    _config_float(cfg, "timeout", 120, positive=True)
+    _config_int(cfg, "retries", 2, minimum=0)
 
 
 # --------------------------------------------------------------------------
@@ -527,14 +621,14 @@ def load_rules(cfg_path, cfg):
     has_repo = repo_path.is_file()
 
     if local_path is not None:
-        local_text = local_path.read_text(encoding="utf-8")
+        local_text = _read_text(local_path, "rules file")
         # Both present and distinct files -> use both, local wins on duplicate ids.
         if has_repo and local_path.resolve() != repo_path.resolve():
-            repo_text = repo_path.read_text(encoding="utf-8")
+            repo_text = _read_text(repo_path, "rules file")
             return local_path, combine_rules(local_text, repo_text)
         return local_path, local_text
     if has_repo:
-        return repo_path, repo_path.read_text(encoding="utf-8")
+        return repo_path, _read_text(repo_path, "rules file")
     raise ReviewError(f"rules file not found: {rules_rel}")
 
 
@@ -710,15 +804,30 @@ def build_tree(root, excluded, max_entries=400):
 # LLM client (OpenAI-compatible /chat/completions)
 # --------------------------------------------------------------------------
 
+def _as_token_count(value):
+    """Tolerant token-count extraction for usage telemetry (bad values count as 0).
+
+    Usage is informational only — a malformed counter must never fail the review.
+    """
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int) and value > 0:
+        return value
+    if isinstance(value, float) and value.is_integer() and value > 0:
+        return int(value)
+    return 0
+
+
 def llm_call(cfg, messages, tools, progress=None, stats=None):
     endpoint = str(cfg.get("endpoint") or "").rstrip("/")
     if not endpoint:
         raise ReviewError("config: 'endpoint' is required")
+    temperature = _config_float(cfg, "temperature", 0.2, minimum=0)
     url = endpoint + "/chat/completions"
     body = {
         "model": cfg.get("model"),
         "messages": messages,
-        "temperature": float(cfg.get("temperature", 0.2)),
+        "temperature": temperature,
     }
     if not body["model"]:
         raise ReviewError("config: 'model' is required")
@@ -731,8 +840,8 @@ def llm_call(cfg, messages, tools, progress=None, stats=None):
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
-    retries = int(cfg.get("retries", 2))
-    timeout = float(cfg.get("timeout", 120))
+    retries = _config_int(cfg, "retries", 2, minimum=0)
+    timeout = _config_float(cfg, "timeout", 120, positive=True)
     last_err = None
     for attempt in range(retries + 1):
         try:
@@ -741,13 +850,22 @@ def llm_call(cfg, messages, tools, progress=None, stats=None):
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 payload = json.loads(resp.read().decode("utf-8"))
             elapsed = time.monotonic() - started
-            msg = payload["choices"][0]["message"]
+            # Validate the response shape step by step so a malformed payload
+            # raises ReviewError (exit 2) instead of a raw TypeError/KeyError.
+            if not isinstance(payload, dict):
+                raise ReviewError("LLM returned an unexpected response shape")
+            choices = payload.get("choices")
+            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                raise ReviewError("LLM returned an unexpected response shape")
+            msg = choices[0].get("message")
             if not isinstance(msg, dict):
                 raise ReviewError("LLM returned an unexpected response shape")
             if stats is not None:
-                usage = payload.get("usage") or {}
-                stats["completion_tokens"] += int(usage.get("completion_tokens") or 0)
-                stats["prompt_tokens"] += int(usage.get("prompt_tokens") or 0)
+                usage = payload.get("usage")
+                if not isinstance(usage, dict):
+                    usage = {}
+                stats["completion_tokens"] += _as_token_count(usage.get("completion_tokens"))
+                stats["prompt_tokens"] += _as_token_count(usage.get("prompt_tokens"))
                 stats["llm_time"] += elapsed
                 stats["calls"] += 1
             return msg
@@ -774,8 +892,8 @@ def llm_call(cfg, messages, tools, progress=None, stats=None):
                 time.sleep(delay)
                 continue
             raise ReviewError(f"LLM request failed — {last_err}")
-        except (json.JSONDecodeError, KeyError, IndexError) as e:
-            raise ReviewError(f"LLM returned an unexpected response: {e}")
+        except (json.JSONDecodeError, KeyError, IndexError, TypeError) as e:
+            raise ReviewError(f"LLM returned an unexpected response: {_one_line(e)}")
         except TimeoutError:
             last_err = "timeout"
             if attempt < retries:
@@ -818,8 +936,8 @@ def probe_endpoint(cfg, api_key):
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
-    timeout = float(cfg.get("timeout", 120))
-    retries = int(cfg.get("retries", 2))
+    timeout = _config_float(cfg, "timeout", 120, positive=True)
+    retries = _config_int(cfg, "retries", 2, minimum=0)
     started = time.monotonic()
     last_detail = ""
     for attempt in range(retries + 1):
@@ -1231,7 +1349,7 @@ def reasoning_log_line(field, value, multi=False):
 
 
 def run_agent(cfg, root, rules_text, excluded, tree, progress, dump_path=None, stats=None):
-    max_turns = int(cfg.get("max_turns", 30))
+    max_turns = _config_int(cfg, "max_turns", 30, minimum=0)
     system = SYSTEM_TEMPLATE.format(rules=rules_text.strip(), max_turns=max_turns,
                                     pass_score=resolve_pass_score(cfg))
     messages = [
@@ -1287,7 +1405,13 @@ def run_agent(cfg, root, rules_text, excluded, tree, progress, dump_path=None, s
                 continue
 
             for tc in tool_calls:
-                fn = tc.get("function") or {}
+                if not isinstance(tc, dict):
+                    raise ReviewError("LLM returned an unexpected response shape (tool call must be an object)")
+                fn = tc.get("function")
+                if fn is None:
+                    fn = {}
+                elif not isinstance(fn, dict):
+                    raise ReviewError("LLM returned an unexpected response shape (tool call 'function' must be an object)")
                 name = fn.get("name") or "?"
                 raw_args = fn.get("arguments") or "{}"
                 try:
@@ -1343,13 +1467,21 @@ def run_agent(cfg, root, rules_text, excluded, tree, progress, dump_path=None, s
             if msg.get("content"):
                 progress.emit(f"model: {msg['content']}")
         for tc in tool_calls or []:
-            fn = tc.get("function") or {}
+            if not isinstance(tc, dict):
+                raise ReviewError("LLM returned an unexpected response shape (tool call must be an object)")
+            fn = tc.get("function")
+            if fn is None:
+                fn = {}
+            elif not isinstance(fn, dict):
+                raise ReviewError("LLM returned an unexpected response shape (tool call 'function' must be an object)")
             if fn.get("name") == "submit_report":
                 progress.emit("→ submit_report (final, forced)")
+                raw = fn.get("arguments") or "{}"
                 try:
-                    return finalize(json.loads(fn.get("arguments") or "{}"), root, cfg)
+                    args = json.loads(raw) if isinstance(raw, str) else raw
                 except json.JSONDecodeError:
-                    pass
+                    continue
+                return finalize(args, root, cfg)
         parsed = try_parse_submit_from_text(msg.get("content") or "")
         if parsed:
             progress.ok("model submitted the report as plain text — finalizing")
@@ -1494,8 +1626,11 @@ def render_report(report, use_color):
 
 
 def write_json(report, path):
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(report, f, indent=2, ensure_ascii=False)
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(report, f, indent=2, ensure_ascii=False)
+    except OSError as e:
+        raise ReviewError(f"cannot write JSON report to {path}: {e}")
 
 
 def write_markdown(report, path):
@@ -1525,8 +1660,11 @@ def write_markdown(report, path):
         lines.append("")
         lines.append(report["summary"])
         lines.append("")
-    with open(path, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines))
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines))
+    except OSError as e:
+        raise ReviewError(f"cannot write Markdown report to {path}: {e}")
 
 
 # --------------------------------------------------------------------------
@@ -1567,16 +1705,20 @@ def do_init(force=False):
             print(f"error: bundled rules.md not found at {src}", file=sys.stderr)
             return 2
     written = []
-    if cfg_path.exists() and not force:
-        print(f"skip: {cfg_path} already exists (use --force to overwrite)")
-    else:
-        cfg_path.write_text(INIT_CONFIG, encoding="utf-8")
-        written.append(str(cfg_path))
-    if need_rules:
-        rules_path.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
-        written.append(str(rules_path))
-    else:
-        print(f"skip: {rules_path} already exists (use --force to overwrite)")
+    try:
+        if cfg_path.exists() and not force:
+            print(f"skip: {cfg_path} already exists (use --force to overwrite)")
+        else:
+            cfg_path.write_text(INIT_CONFIG, encoding="utf-8")
+            written.append(str(cfg_path))
+        if need_rules:
+            rules_path.write_text(_read_text(src, "bundled rules file"), encoding="utf-8")
+            written.append(str(rules_path))
+        else:
+            print(f"skip: {rules_path} already exists (use --force to overwrite)")
+    except OSError as e:
+        print(f"error: cannot write files: {e}", file=sys.stderr)
+        return 2
     if written:
         print("wrote: " + ", ".join(written))
         print("Edit the config (model/endpoint/key) and rules.md, then run: ansible-review")
@@ -1629,6 +1771,8 @@ def main(argv=None):
     try:
         cfg_path = find_config(args.config)
         cfg = load_config(cfg_path)
+        # Fail fast on invalid numeric config before any I/O or network work.
+        validate_config(cfg)
 
         if args.test:
             if args.verbose:
@@ -1708,6 +1852,14 @@ def main(argv=None):
         return 2
     except KeyboardInterrupt:
         progress.warn(f"interrupted after {human_duration(time.time() - progress.t0)}")
+        return 2
+    except Exception as e:  # noqa: BLE001 — final boundary: never leak a traceback
+        # Anything unforeseen still exits 2 with a concise message, preserving
+        # the documented contract (1 = completed failing review).
+        progress.fail(f"unexpected error: {type(e).__name__}: {_one_line(e)}")
+        if args.verbose:
+            import traceback
+            traceback.print_exc(file=sys.stderr)
         return 2
 
 
