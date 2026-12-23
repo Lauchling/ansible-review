@@ -113,8 +113,9 @@ def make_fixture(root):
 
 
 def write_config(root, port, extra=""):
+    # Dummy key quoted: plain scalars cannot start with '*' (YAML alias).
     text = (f"model: test-model\nendpoint: http://127.0.0.1:{port}/v1\n"
-            f"api_key: ***\nrules: rules.md\nmax_turns: 30\n")
+            f"api_key: \"***\"\nrules: rules.md\nmax_turns: 30\n")
     if extra:
         text += extra
     (root / "test.yaml").write_text(text, encoding="utf-8")

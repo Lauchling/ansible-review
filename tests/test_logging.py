@@ -130,9 +130,12 @@ def expected_rules_loaded():
 
 
 def write_config(root, port, extra=""):
+    # The dummy key is quoted on purpose: a plain YAML scalar cannot start
+    # with '*' (alias indicator), so 'api_key: ***' is a ScannerError under
+    # PyYAML. Quoting keeps the fixture valid for both parser paths.
     (root / "test.yaml").write_text(
         f"model: test-model\nendpoint: http://127.0.0.1:{port}/v1\n"
-        f"api_key: ***\nrules: rules.md\nmax_turns: 30\n{extra}",
+        f"api_key: \"***\"\nrules: rules.md\nmax_turns: 30\n{extra}",
         encoding="utf-8")
 
 

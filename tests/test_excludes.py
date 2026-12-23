@@ -41,9 +41,11 @@ DEEP_TOKEN="***"
 VAULT_VALUE = "s3cret-value"
 NORMAL_LINE = "state: latest"
 
+# Dummy key quoted: plain scalars cannot start with '*' (YAML alias indicator),
+# so the fixture stays valid under PyYAML as well as the fallback parser.
 EXCLUDE_CFG = """model: test-model
 endpoint: http://127.0.0.1:{port}/v1
-api_key: ***
+api_key: "***"
 rules: rules.md
 max_turns: 30
 exclude:

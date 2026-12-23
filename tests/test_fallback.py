@@ -114,9 +114,10 @@ def main():
         root = Path(tmp)
         fake_home = root / "home"
         fake_home.mkdir()
+        # Dummy key quoted: plain scalars cannot start with '*' (alias).
         (root / "ansible-review.yaml").write_text(
             "model: local-model\nendpoint: http://127.0.0.1:9/v1\n"
-            "api_key: ***\nrules: rules.md\nmax_turns: 1\n", encoding="utf-8")
+            "api_key: \"***\"\nrules: rules.md\nmax_turns: 1\n", encoding="utf-8")
         env = {"HOME": str(fake_home), "USERPROFILE": str(fake_home)}
         p = run_tool(root, env=env)
         out = p.stdout + p.stderr
@@ -132,8 +133,9 @@ def main():
         fake_home.mkdir()
         # A config that points at a missing rules file; the repo rules.md must
         # be used instead. Endpoint left blank so we fail fast after rules load.
+        # Dummy key quoted: plain scalars cannot start with '*' (alias).
         (root / "ansible-review.yaml").write_text(
-            "model: m\nendpoint: http://127.0.0.1:9/v1\napi_key: ***\n"
+            "model: m\nendpoint: http://127.0.0.1:9/v1\napi_key: \"***\"\n"
             "rules: does-not-exist.md\nmax_turns: 1\n", encoding="utf-8")
         env = {"HOME": str(fake_home), "USERPROFILE": str(fake_home)}
         p = run_tool(root, env=env)
