@@ -234,6 +234,22 @@ every scan runs in a child process that is killed after `search_timeout`
 seconds (default 10). Invalid patterns are reported back to the model instead
 of failing the run.
 
+## GitLab CI
+
+A ready-to-adapt pipeline lives in [`examples/gitlab-ci.yaml`](examples/gitlab-ci.yaml).
+Copy it into the target Ansible repository as `.gitlab-ci.yml` (or point the
+`CI_CONFIG_PATH` variable at it). The single `review` job:
+
+- checks out this tool from `ANSIBLE_REVIEW_REPO`,
+- fetches `rules.md` from a dedicated rules repository (`RULES_REPO_URL`),
+- reads the LLM API key from CyberArk Conjur (`conjur get …`) and passes it to
+  the tool via `api_key_env`, so the secret is never written to disk,
+- runs the review against the repository's playbooks and uploads the JSON +
+  Markdown reports as job artifacts.
+
+The job's exit code is the verdict: `0` = pass, `1` = fail, `2` = error.
+Override the rules repo, model, endpoint, and passing score via CI/CD variables.
+
 ## Tests
 
 - `python3 tests/test_logging.py` drives the real tool against a scripted mock

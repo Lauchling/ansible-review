@@ -459,14 +459,26 @@ def find_config(explicit):
 def resolve_api_key(cfg):
     key = cfg.get("api_key")
     if key:
-        return str(key)
-    env = cfg.get("api_key_env")
-    if env:
-        value = os.environ.get(env)
-        if not value:
-            raise ReviewError(f"api_key_env '{env}' is not set in the environment")
-        return value
-    raise ReviewError("config must define 'api_key' or 'api_key_env'")
+        key = str(key)
+    else:
+        env = cfg.get("api_key_env")
+        if env:
+            key = os.environ.get(env)
+            if not key:
+                raise ReviewError(f"api_key_env '{env}' is not set in the environment")
+        else:
+            raise ReviewError("config must define 'api_key' or 'api_key_env'")
+    # HTTP header values are encoded latin-1 by http.client; a key with
+    # characters outside that range would crash the request with an opaque
+    # UnicodeEncodeError. Fail fast with an actionable message instead.
+    try:
+        key.encode("latin-1")
+    except UnicodeEncodeError as e:
+        raise ReviewError(
+            f"api_key contains a character that cannot be encoded in an HTTP "
+            f"header ({e.reason}); check the key/secret source"
+        )
+    return key
 
 
 def resolve_pass_score(cfg):

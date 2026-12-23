@@ -357,12 +357,56 @@ def test_subprocess_review_verdicts():
         server.shutdown()
 
 
+# ---------------------------------------------------------------------------
+# Unit: non-latin-1 API keys fail fast with a clear ReviewError (the HTTP
+# header encoder is latin-1; a stray non-ASCII char would otherwise crash the
+# request deep inside http.client with an opaque UnicodeEncodeError).
+# ---------------------------------------------------------------------------
+
+def test_api_key_validation(ar):
+    bad = "sk-\u2026bad"  # contains U+2026 HORIZONTAL ELLIPSIS
+
+    # non-ASCII api_key straight from config
+    try:
+        ar.resolve_api_key({"api_key": bad})
+        check("api_key: non-latin-1 config key -> ReviewError", False, "no exception raised")
+    except ar.ReviewError as e:
+        check("api_key: non-latin-1 config key -> ReviewError",
+              "header" in str(e) or "HTTP" in str(e), str(e))
+    except Exception as e:
+        check("api_key: non-latin-1 config key -> ReviewError", False,
+              f"{type(e).__name__}: {e}")
+
+    # non-ASCII api_key pulled from the environment
+    os.environ["AR_TEST_BAD_KEY"] = bad
+    try:
+        ar.resolve_api_key({"api_key_env": "AR_TEST_BAD_KEY"})
+        check("api_key: non-latin-1 env key -> ReviewError", False, "no exception raised")
+    except ar.ReviewError as e:
+        check("api_key: non-latin-1 env key -> ReviewError",
+              "header" in str(e) or "HTTP" in str(e), str(e))
+    except Exception as e:
+        check("api_key: non-latin-1 env key -> ReviewError", False,
+              f"{type(e).__name__}: {e}")
+    finally:
+        del os.environ["AR_TEST_BAD_KEY"]
+
+    # ASCII keys are accepted unchanged
+    ascii_key = "sk-" + "123"
+    try:
+        val = ar.resolve_api_key({"api_key": ascii_key})
+        check("api_key: ASCII key accepted", val == ascii_key, repr(val))
+    except Exception as e:
+        check("api_key: ASCII key accepted", False, f"{type(e).__name__}: {e}")
+
+
 def main():
     ar = load_tool()
     test_yaml_error_translation(ar)
     test_output_path_errors(ar)
     test_payload_shapes(ar)
     test_numeric_config_validation(ar)
+    test_api_key_validation(ar)
     test_subprocess_numeric_triggers()
     test_subprocess_bad_yaml()
     test_subprocess_review_verdicts()

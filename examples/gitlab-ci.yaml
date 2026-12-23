@@ -1,0 +1,136 @@
+# =============================================================================
+# Example GitLab CI pipeline — ansible-review
+# =============================================================================
+#
+# TEMPLATE for the target (Ansible) repository. Copy this file into the target
+# repo as `.gitlab-ci.yml` (or point the CI_CONFIG_PATH variable at it).
+#
+# What the job does:
+#   1. Checks out the ansible-review tool from its repository.
+#   2. Fetches the review rules (rules.md) from a dedicated rules repository.
+#   3. Fetches the LLM API key from CyberArk Conjur at runtime.
+#   4. Runs the review against the playbooks in this repository.
+#   5. Uploads the JSON + Markdown reports as job artifacts.
+#
+# The job's exit code is the review verdict:
+#   0 = pass · 1 = fail · 2 = error (config / API / agent problem)
+#
+# Prerequisites in the runner environment:
+#   * A `conjur` CLI that is already authenticated (via CI/CD variables,
+#     authn-k8s, or a pre-authenticated authn session).
+#   * git and Python 3.9+ available.
+#   * A runner image that contains the conjur CLI (see REVIEW_IMAGE).
+#
+# Private repos: if the tool or rules repository is private, set
+# GIT_TOKEN_SECRET to the Conjur secret holding a read-only token. The helper
+# below injects it into the clone URL so no credential is ever written to disk.
+# Leave it empty to clone public repositories.
+
+stages:
+  - review
+
+variables:
+  # --- Where to get the review tool -------------------------------------------
+  ANSIBLE_REVIEW_REPO: "https://github.com/Lauchling/ansible-review.git"
+  ANSIBLE_REVIEW_REF: "main"
+
+  # --- Where to get the review rules ------------------------------------------
+  # >>> Replace RULES_REPO_URL with your real rules repository <<<
+  RULES_REPO_URL: "https://gitlab.example.com/ansible/ansible-review-rules.git"
+  RULES_REPO_REF: "main"
+  RULES_FILE: "rules.md"
+
+  # --- Non-secret LLM configuration -------------------------------------------
+  LLM_ENDPOINT: "https://api.openai.com/v1"
+  LLM_MODEL: "gpt-5.2"
+  PASS_SCORE: "70"
+
+  # --- CyberArk Conjur --------------------------------------------------------
+  # Name of the Conjur secret holding the LLM API key.
+  CONJUR_API_KEY_SECRET: "prod/ansible-review/llm_api_key"
+  # Command used to read a secret. Adjust to your Conjur CLI / auth setup.
+  CONJUR_GET_CMD: "conjur get"
+  # Optional: Conjur secret holding a read-only token for cloning private
+  # repos (tool + rules). Empty = clone public repositories as-is.
+  GIT_TOKEN_SECRET: ""
+
+  # --- Runner image (must contain the conjur CLI) -----------------------------
+  REVIEW_IMAGE: "python:3.12-slim"
+
+  # --- What to review (relative to the repo root) -----------------------------
+  REVIEW_PATH: "."
+
+ansible-review:
+  stage: review
+  image: "$REVIEW_IMAGE"
+  artifacts:
+    when: always
+    paths:
+      - ansible-review-report.json
+      - ansible-review-report.md
+    expire_in: "1 week"
+  before_script:
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends git ca-certificates >/dev/null
+    - |
+      if ! command -v conjur >/dev/null 2>&1; then
+        echo "ERROR: 'conjur' CLI not found in image '$REVIEW_IMAGE'." >&2
+        echo "Use a runner image with the Conjur CLI pre-installed." >&2
+        exit 1
+      fi
+    # Helper shared by the whole job: before_script and script run in a single
+    # shell context, so this function is visible to every script step. It clones
+    # a repository, injecting a read-only token from Conjur when GIT_TOKEN_SECRET
+    # is set (private repos). The token lives only in a shell variable.
+    - |
+      clone_repo() {
+        url="$1"; dest="$2"; ref="$3"
+        if [ -n "$GIT_TOKEN_SECRET" ]; then
+          if ! token="$($CONJUR_GET_CMD "$GIT_TOKEN_SECRET")"; then
+            echo "ERROR: could not read git token from '$GIT_TOKEN_SECRET'." >&2
+            return 1
+          fi
+          if [ -z "$token" ]; then
+            echo "ERROR: empty token from Conjur for '$GIT_TOKEN_SECRET'." >&2
+            return 1
+          fi
+          url="$(printf '%s' "$url" | sed -E 's#^https://#https://oauth2:***@#')"
+        fi
+        git clone --depth 1 --branch "$ref" "$url" "$dest"
+      }
+  script:
+    # 1. Fetch the review tool.
+    - clone_repo "$ANSIBLE_REVIEW_REPO" /opt/ansible-review "$ANSIBLE_REVIEW_REF"
+    # 2. Fetch the review rules from the rules repository.
+    - clone_repo "$RULES_REPO_URL" /tmp/ansible-rules "$RULES_REPO_REF"
+    - |
+      if [ ! -f "/tmp/ansible-rules/$RULES_FILE" ]; then
+        echo "ERROR: '$RULES_FILE' not found in '$RULES_REPO_URL' (ref '$RULES_REPO_REF')." >&2
+        exit 1
+      fi
+    # 3. Fetch secrets from CyberArk Conjur.
+    #    The key is exported into the environment and referenced via api_key_env,
+    #    so it is never written to the config file.
+    - |
+      LLM_API_KEY="$($CONJUR_GET_CMD "$CONJUR_API_KEY_SECRET")"
+      if [ -z "$LLM_API_KEY" ]; then
+        echo "ERROR: '$CONJUR_GET_CMD' returned an empty value for '$CONJUR_API_KEY_SECRET'." >&2
+        exit 1
+      fi
+      export LLM_API_KEY
+    # 4. Write the review config.
+    - |
+      cat > ansible-review.yaml <<EOF
+      model: $LLM_MODEL
+      endpoint: $LLM_ENDPOINT
+      api_key_env: LLM_API_KEY
+      rules: /tmp/ansible-rules/$RULES_FILE
+      pass_score: $PASS_SCORE
+      EOF
+    # 5. Run the review. Exit code: 0 = pass, 1 = fail, 2 = error.
+    - >-
+      python /opt/ansible-review/ansible_review.py
+      --config ansible-review.yaml
+      --path "$REVIEW_PATH"
+      --json ansible-review-report.json
+      --markdown ansible-review-report.md
