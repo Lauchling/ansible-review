@@ -40,7 +40,7 @@ model: gpt-5.2
 endpoint: https://api.openai.com/v1   # any OpenAI-compatible endpoint
 api_key_env: OPENAI_API_KEY           # or: api_key: sk-...
 rules: rules.md
-max_turns: 30
+max_turns: 30                        # turn budget; on exhaustion, one final forced submission attempt is added
 temperature: 0.2
 timeout: 120
 retries: 2                           # retries for transient failures (429/5xx/network/timeout); exponential backoff
@@ -204,11 +204,15 @@ returns token usage.
 ## How it works
 
 The harness gives the model four tools — `list_dir`, `read_file`,
-`search_files`, `submit_report` — and a turn budget. The model explores the
-tree, then must call `submit_report(verdict, score, summary, findings[])` with
-a **required** integer `score` in `0-100`. The harness parses that, renders the
-report, and exits. If the model never submits within `max_turns`, or submits a
-missing / non-integer / out-of-range score, the run fails with exit `2`.
+`search_files`, `submit_report` — and a turn budget of `max_turns` assistant
+turns. The model explores the tree, then must call
+`submit_report(verdict, score, summary, findings[])` with a **required**
+integer `score` in `0-100`. The harness parses that, renders the report, and
+exits. If the model never submits within `max_turns`, the harness makes **one
+final forced submission attempt** — a single extra LLM call beyond `max_turns`,
+so at most `max_turns + 1` calls in total. If that attempt also fails to
+produce a valid report, or a submitted score is missing / non-integer /
+out-of-range, the run fails with exit `2`.
 
 File reads are sandboxed to the review root (path escapes are rejected) and
 truncated at ~24KB. The directory tree embedded in the prompt never follows

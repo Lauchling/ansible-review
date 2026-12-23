@@ -1582,7 +1582,7 @@ Ansible content under the review root, strictly following the rules below.
 - Explore the directory tree with list_dir / read_file / search_files before drawing conclusions.
 - Base every finding on concrete evidence: file, line (if known), and the rule id it violates.
 - Be strict but fair. Do not invent problems that are not there. Do not pad the report.
-- You have at most {max_turns} assistant turns. Budget them.
+- Turn budget: {max_turns} assistant turns. If you run out without submitting, you get one final forced submission attempt — then submit your best assessment, even if it is incomplete.
 - When you have enough evidence, call submit_report exactly once with your verdict.
 - If you run low on turns, submit your best assessment anyway and note limitations in the summary.
 
@@ -1754,7 +1754,7 @@ def run_agent(cfg, root, rules_text, excluded, tree, progress, dump_path=None, s
             turns += 1
 
         # Out of turns: one final forced attempt without tools.
-        progress.warn(f"turn budget exhausted ({max_turns} turns) — requesting a final submission")
+        progress.warn(f"turn budget exhausted ({max_turns} turns) — one final forced submission attempt")
         messages.append({"role": "user", "content":
             "You have exhausted your turns. You must call submit_report now with your "
             "best assessment, even if incomplete."})
@@ -1986,6 +1986,7 @@ endpoint: https://api.openai.com/v1
 api_key_env: OPENAI_API_KEY
 
 rules: rules.md
+# Turn budget; on exhaustion, one final forced submission attempt is added
 max_turns: 30
 temperature: 0.2
 timeout: 120
