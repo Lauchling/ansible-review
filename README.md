@@ -61,6 +61,7 @@ to reference the rule id in every finding.
 ```
 ansible-review [--config FILE] [--path DIR] [--init] [--force]
                [--json FILE] [--markdown FILE] [--verbose] [--no-color]
+               [--test]
 ```
 
 - `--config` — config file (default: `./ansible-review.yaml`, then
@@ -71,6 +72,25 @@ ansible-review [--config FILE] [--path DIR] [--init] [--force]
 - `--verbose` — extra detail on stderr (full tool arguments, result previews,
   model replies)
 - `--no-color` — disable ANSI colors (also honors `NO_COLOR`)
+- `--test` — test the configured LLM endpoint and exit without running a
+  review (see below)
+
+## Testing the endpoint (`--test`)
+
+Validates the config against the live endpoint before committing to a full
+run — useful in CI or before a real review:
+
+```bash
+ansible-review --test
+```
+
+It sends a single minimal `/chat/completions` probe and reports three checks:
+**connectivity** (endpoint reachable), **auth** (credentials accepted), and
+**model** (the configured model responds). Exit code `0` when all checks
+pass, `2` on any failure (bad config, unreachable endpoint, rejected key,
+unknown model, non-OpenAI-compatible response). The probe honors `timeout`
+and `retries` from the config, so transient 5xx/network errors are retried
+like in a real run.
 
 ## Terminal output
 
