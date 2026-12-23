@@ -6,7 +6,8 @@ prints a report, and signals the verdict via exit code.
 
 - **Exit `0`** — playbook passed
 - **Exit `1`** — review completed, playbook deemed insufficient
-- **Exit `2`** — review could not be completed (config / API / agent error)
+- **Exit `2`** — review could not be completed (config / API / agent error,
+  or a missing / non-integer / out-of-range `score` in the submitted report)
 
 ## Requirements
 
@@ -53,10 +54,17 @@ OpenRouter, vLLM, Ollama, an internal corporate gateway, etc.).
 
 ## Verdict & passing score
 
-The model returns a `verdict` and a 0-100 `score`. The harness gates the final
-verdict on the score: the playbook **passes only if `score >= pass_score`**
-(default `70`), regardless of the verdict the model picked. So a model that
-says "pass" but scores below the threshold still exits `1`. Override the
+The model returns a `verdict` and a **required** integer `score` in `0-100`.
+A missing, non-integer, or out-of-range score is a hard error — the run fails
+with exit `2` (the harness never clamps a score or falls back to the model's
+own verdict). The final verdict is gated on the score, not on the model's pick:
+
+- the playbook **passes only if `score >= pass_score`** (default `70`);
+- a report containing **any critical finding can never pass**, no matter how
+  high the score.
+
+So a model that says "pass" but scores below the threshold still exits `1`,
+and a high score cannot rescue a report with a critical finding. Override the
 threshold per-run with `--pass-score`.
 
 ## Rules (`rules.md`)
@@ -78,7 +86,8 @@ it falls back to the copies shipped next to the script:
 - **Rules** — if there is no `rules.md` in the working dir, the repo's
   `rules.md` (next to the script) is used. If **both** exist, they are merged:
   your local rules come first and win on duplicate rule ids; repo-only rules
-  and sections are appended.
+  — including rules defined in the header, before the first `##` section —
+  and repo-only sections are appended.
 
 So a bare `python3 ansible_review.py` in any folder reviews against the repo's
 rules unless you provide your own.
@@ -138,6 +147,12 @@ Two ways to see what the model is actually doing:
   and every tool result. Useful for offline inspection; it is written even if
   the review errors out.
 
+Supported reasoning fields (`reasoning_content`, `reasoning`) are kept on the
+assistant message: they are echoed back to the provider on later turns (some
+reasoning models require this) and never mixed into the stdout report. In
+`--verbose` each field is printed as `model reasoning: …` (newlines collapsed,
+long values truncated; the dump holds the full text).
+
 ```bash
 # follow the reasoning live
 ansible-review --verbose
@@ -187,12 +202,16 @@ returns token usage.
 
 The harness gives the model four tools — `list_dir`, `read_file`,
 `search_files`, `submit_report` — and a turn budget. The model explores the
-tree, then must call `submit_report(verdict, score, summary, findings[])`. The
-harness parses that, renders the report, and exits. If the model never submits
-within `max_turns`, the run fails with exit `2`.
+tree, then must call `submit_report(verdict, score, summary, findings[])` with
+a **required** integer `score` in `0-100`. The harness parses that, renders the
+report, and exits. If the model never submits within `max_turns`, or submits a
+missing / non-integer / out-of-range score, the run fails with exit `2`.
 
 File reads are sandboxed to the review root (path escapes are rejected) and
-truncated at ~24KB.
+truncated at ~24KB. The directory tree embedded in the prompt never follows
+symlinks: each link is listed with its raw target (`name -> target`, marked
+`(broken)` when unresolvable), so nothing outside the review root can leak
+into the tree, and symlink cycles cannot hang the walk.
 
 ## Tests
 
@@ -202,7 +221,20 @@ truncated at ~24KB.
   scenarios.
 - `python3 tests/test_fallback.py` covers the config/rules fallback lookup and
   the local+repo rules merge.
-- `python3 tests/test_pass_score.py` covers the configurable passing-score
-  verdict gate (config value, `--pass-score` override, and exit codes).
+- `python3 tests/test_pass_score.py` covers the fail-closed passing-score gate:
+  score validation (missing / non-integer / out-of-range → exit `2`), the
+  critical-finding veto, threshold boundaries, the config value, the
+  `--pass-score` override, and exit codes.
+- `python3 tests/test_reasoning.py` covers reasoning-field preservation:
+  `reasoning_content`/`reasoning` on tool-call and final messages, echo-back
+  round-trips, dump contents, verbose rendering, and providers that return
+  no reasoning fields.
+- `python3 tests/test_tree_symlinks.py` covers the prompt tree's symlink
+  policy: external directory symlinks, in-root symlinks, cycles, broken
+  links, and that no external metadata enters the prompt.
+- `python3 tests/test_mini_yaml.py` covers the stdlib-only fallback YAML
+  parser: the complete README configuration example parses to clean values
+  with PyYAML imports blocked, inline comments are stripped, `#` inside
+  quoted scalars survives, and comment-only lines are skipped.
 
 No live API or network access needed.

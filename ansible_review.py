@@ -174,11 +174,55 @@ def _parse_scalar(s):
     return s
 
 
+def _strip_inline_comment(s):
+    """Remove an unquoted inline comment from a YAML value string.
+
+    Per the YAML spec, '#' starts a comment only when it is outside quotes and
+    either at the start of the value or preceded by whitespace. '#' inside a
+    quoted scalar is preserved. A quoted scalar only begins when the first
+    non-space character is a quote, so apostrophes in plain scalars
+    (e.g. "don't") stay literal.
+    """
+    out = []
+    quote = None
+    started = False
+    i = 0
+    n = len(s)
+    while i < n:
+        c = s[i]
+        if quote is not None:
+            out.append(c)
+            if c == "\\" and quote == '"' and i + 1 < n:
+                out.append(s[i + 1])  # escaped character inside double quotes
+                i += 2
+                continue
+            if c == quote:
+                quote = None
+            i += 1
+            continue
+        if c in " \t":
+            out.append(c)
+            i += 1
+            continue
+        if not started and c in "\"'":
+            quote = c
+            started = True
+            out.append(c)
+            i += 1
+            continue
+        if c == "#" and (not out or out[-1] in " \t"):
+            break  # comment starts here; drop the rest
+        out.append(c)
+        started = True
+        i += 1
+    return "".join(out).rstrip()
+
+
 def _mini_yaml(text):
     """Parse the small YAML subset used by the config file (no PyYAML needed).
 
-    Supports nested mappings, lists, scalars, comments. Enough for the config
-    schema this tool defines.
+    Supports nested mappings, lists, scalars, comments (whole-line and
+    unquoted inline). Enough for the config schema this tool defines.
     """
     lines = text.splitlines()
 
@@ -207,7 +251,7 @@ def _mini_yaml(text):
                 li = len(line) - len(line.lstrip())
                 if li < indent or not stripped.startswith("- "):
                     break
-                items.append(_parse_scalar(stripped[2:]))
+                items.append(_parse_scalar(_strip_inline_comment(stripped[2:])))
                 i += 1
             return items, i
         # mapping
@@ -227,7 +271,7 @@ def _mini_yaml(text):
                 raise ReviewError(f"config: expected 'key: value' at line: {line!r}")
             key, _, val = stripped.partition(":")
             key = key.strip()
-            val = val.strip()
+            val = _strip_inline_comment(val.strip())
             i += 1
             if val == "":
                 j = skip_blank(i)
@@ -391,9 +435,20 @@ def _split_rules(body):
 
 
 def combine_rules(local_text, repo_text):
-    """Merge two rules documents; for duplicate rule ids the local rules win."""
+    """Merge two rules documents; for duplicate rule ids the local rules win.
+
+    Repo-only content is preserved:
+      - Header rules (defined before the first '##' section) are appended to
+        the merged header area after the local header rules, unless the local
+        document defines the same id anywhere.
+      - Sections that exist only in the repo are appended after the local ones.
+    A rule id defined anywhere in the local document (header or any section)
+    suppresses the repo rule with the same id. Introductory prose follows the
+    same precedence: the local header prose wins; the repo's prose is used
+    only when the local header has none.
+    """
     local_header, local_sections = _split_sections(local_text)
-    _, repo_sections = _split_sections(repo_text)
+    repo_header, repo_sections = _split_sections(repo_text)
 
     def section_map(sections):
         d = {}
@@ -411,8 +466,19 @@ def combine_rules(local_text, repo_text):
     local_ids = set()
     for _t, (_p, rules) in local_map.items():
         local_ids.update(rid for rid, _ in rules)
-    _, header_rules = _split_rules(local_header)
-    local_ids.update(rid for rid, _ in header_rules)
+    local_prose, local_header_rules = _split_rules(local_header)
+    local_ids.update(rid for rid, _ in local_header_rules)
+
+    # Repo header rules that survive: ids not defined anywhere locally, and
+    # deduped within the repo header itself (first occurrence wins).
+    repo_prose, repo_header_rules = _split_rules(repo_header)
+    kept_header_rules = []
+    seen_ids = set()
+    for rid, blk in repo_header_rules:
+        if rid in local_ids or rid in seen_ids:
+            continue
+        seen_ids.add(rid)
+        kept_header_rules.append(blk)
 
     # Section order: local sections first, then any repo-only sections.
     titles = [t for t, _ in local_sections]
@@ -421,8 +487,13 @@ def combine_rules(local_text, repo_text):
             titles.append(t)
 
     parts = []
-    if local_header.strip():
-        parts.append(local_header.rstrip())
+    header_blocks = [blk for _rid, blk in local_header_rules] + kept_header_rules
+    header_prose = local_prose if local_prose.strip() else repo_prose
+    if header_prose.strip():
+        parts.append(header_prose.rstrip())
+        if header_blocks:
+            parts.append("")
+    parts.extend(header_blocks)
     for title in titles:
         local_preamble, local_rules = local_map.get(title, ("", []))
         repo_preamble, repo_rules = repo_map.get(title, ("", []))
@@ -476,24 +547,65 @@ DEFAULT_EXCLUDES = [".git", ".ansible", ".venv", "node_modules", "*.retry", "*.l
 EXCLUDED_DIR_NAMES = {".git", ".ansible", ".venv", "node_modules", "__pycache__"}
 
 
-def make_excluder(cfg):
-    patterns = DEFAULT_EXCLUDES + [str(x) for x in (cfg.get("exclude") or [])]
+class Excluder:
+    """Decides which paths/files are excluded from the review.
 
-    def excluded(rel_parts, name):
+    Two entry points, both operating on root-relative paths:
+
+    * ``excluded(rel_parts, name)`` — per-entry check used while walking a
+      directory (list_dir / search_files / build_tree). ``rel_parts`` is the
+      parent directory's relative path split on "/", ``name`` the entry name.
+    * ``path_excluded(rel)`` — whole-path check used before a direct read
+      (read_file). Returns True if ANY component of the (already resolved and
+      normalized) relative path is excluded, so a file cannot be read through
+      a symlink alias, an internal '..' segment, or a path that traverses an
+      excluded directory.
+    """
+
+    def __init__(self, cfg):
+        self.patterns = DEFAULT_EXCLUDES + [str(x) for x in (cfg.get("exclude") or [])]
+
+    def __call__(self, rel_parts, name):
         if name in EXCLUDED_DIR_NAMES:
             return True
-        rel = "/".join(rel_parts + [name])
-        for pat in patterns:
+        rel = "/".join(list(rel_parts) + [name])
+        for pat in self.patterns:
             if fnmatch_rel(rel, pat) or fnmatch_rel(name, pat):
                 return True
         return False
 
-    return excluded
+    def path_excluded(self, rel):
+        """True if any component of the root-relative path ``rel`` is excluded.
+
+        ``rel`` must already be resolved and normalized relative to the review
+        root. Each ancestor directory and the final component is tested with the
+        same rule list_dir would apply while walking, so the two agree.
+        """
+        parts = rel.split("/")
+        for i, name in enumerate(parts):
+            if self(parts[:i], name):
+                return True
+        return False
+
+
+def make_excluder(cfg):
+    return Excluder(cfg)
 
 
 def fnmatch_rel(rel, pat):
     from fnmatch import fnmatch
     return fnmatch(rel, pat) or fnmatch(os.path.basename(rel), pat)
+
+
+def root_rel(root, p):
+    """Root-relative posix path of a path inside root ('.' for the root itself).
+
+    Returns None when ``p`` is not under ``root``.
+    """
+    try:
+        return p.relative_to(root).as_posix()
+    except ValueError:
+        return None
 
 
 def _inside_root(root_resolved, p):
@@ -517,8 +629,8 @@ def safe_path(root, rel):
     return p
 
 
-def read_text_sandboxed(root, rel, max_bytes=24000):
-    p = safe_path(root, rel)
+def read_text_at(p, rel, max_bytes=24000):
+    """Read a file at an already-resolved absolute path (no sandbox check)."""
     if not p.is_file():
         raise ReviewError(f"not a file: {rel}")
     with open(p, "rb") as f:
@@ -533,33 +645,58 @@ def read_text_sandboxed(root, rel, max_bytes=24000):
     return text, truncated
 
 
+def read_text_sandboxed(root, rel, max_bytes=24000):
+    return read_text_at(safe_path(root, rel), rel, max_bytes)
+
+
 def build_tree(root, excluded, max_entries=400):
-    """Directory snapshot for the system prompt."""
+    """Directory snapshot for the system prompt.
+
+    Symlink policy: symlinks are never followed. Every link is shown as a
+    leaf annotated with its raw target ("name -> target"); a link whose
+    target does not exist is annotated "(broken)". Nothing outside the
+    review root is listed or stat'ed, and cycles cannot occur because no
+    link is ever traversed.
+    """
     lines = []
     count = 0
+
+    def kind(e):
+        # Directories first, then files, then symlinks. Symlink targets are
+        # never stat'ed, so ordering can't leak external metadata either.
+        if e.is_symlink():
+            return 2
+        return 0 if e.is_dir() else 1
 
     def walk(d, rel_parts, depth):
         nonlocal count
         if depth > 12:
             return
         try:
-            entries = sorted(d.iterdir(), key=lambda e: (e.is_file(), e.name.lower()))
+            entries = sorted(d.iterdir(), key=lambda e: (kind(e), e.name.lower()))
         except OSError:
             return
         for e in entries:
             if excluded(rel_parts, e.name):
                 continue
-            if e.is_dir():
-                lines.append(f"{('/'.join(rel_parts + [e.name])) + '/'}")
+            rel = "/".join(rel_parts + [e.name])
+            if e.is_symlink():
+                try:
+                    target = os.readlink(e)
+                except OSError:
+                    target = "?"
+                broken = "" if os.path.exists(e) else " (broken)"
+                lines.append(f"{rel} -> {target}{broken}")
+            elif e.is_dir():
+                lines.append(f"{rel}/")
                 walk(e, rel_parts + [e.name], depth + 1)
-                count += 1
             else:
                 try:
                     size = e.stat().st_size
                 except OSError:
                     size = -1
-                lines.append(f"{'/'.join(rel_parts + [e.name])}  ({size} bytes)")
-                count += 1
+                lines.append(f"{rel}  ({size} bytes)")
+            count += 1
             if count >= max_entries:
                 return
 
@@ -884,7 +1021,7 @@ TOOL_SCHEMAS = [
                 "type": "object",
                 "properties": {
                     "verdict": {"type": "string", "enum": ["pass", "fail"]},
-                    "score": {"type": "integer", "description": "Overall cleanliness score 0-100 (optional)."},
+                    "score": {"type": "integer", "description": "Overall cleanliness score, integer 0-100 (required)."},
                     "summary": {"type": "string", "description": "Short overall assessment (2-5 sentences)."},
                     "findings": {
                         "type": "array",
@@ -901,7 +1038,7 @@ TOOL_SCHEMAS = [
                         },
                     },
                 },
-                "required": ["verdict", "summary", "findings"],
+                "required": ["verdict", "score", "summary", "findings"],
             },
         },
     },
@@ -918,9 +1055,13 @@ class ToolExecutor:
         p = safe_path(self.root, rel)
         if not p.is_dir():
             raise ReviewError(f"not a directory: {rel}")
+        # Exclusion is evaluated against the resolved, root-relative path so a
+        # symlinked directory cannot be used to bypass the exclude rules.
+        rel_resolved = root_rel(self.root, p)
+        rel_parts = [] if rel_resolved in (None, ".") else rel_resolved.split("/")
         out = []
         for e in sorted(p.iterdir(), key=lambda e: (e.is_file(), e.name.lower())):
-            if self.excluded(rel.split("/"), e.name):
+            if self.excluded(rel_parts, e.name):
                 continue
             if e.is_dir():
                 out.append(f"{e.name}/")
@@ -934,7 +1075,15 @@ class ToolExecutor:
 
     def read_file(self, args):
         rel = str(args.get("path") or "")
-        text, _ = read_text_sandboxed(self.root, rel)
+        p = safe_path(self.root, rel)
+        # Enforce the exclude rules on the resolved, root-relative path BEFORE
+        # reading, so excluded content is never returned. safe_path resolves
+        # symlinks and internal '..' segments, so a direct read cannot bypass a
+        # directory exclude via a symlink alias or a '..' detour.
+        rel_resolved = root_rel(self.root, p)
+        if rel_resolved is not None and self.excluded.path_excluded(rel_resolved):
+            raise ReviewError(f"path excluded from review: {rel}")
+        text, _ = read_text_at(p, rel)
         return text
 
     def search_files(self, args):
@@ -962,6 +1111,11 @@ class ToolExecutor:
                 except OSError:
                     continue
                 if not _inside_root(self.root, resolved):
+                    continue
+                # Exclude rules are applied to the resolved path as well, so a
+                # symlink inside the root cannot point at an excluded file.
+                rel_resolved = root_rel(self.root, resolved)
+                if rel_resolved is not None and self.excluded.path_excluded(rel_resolved):
                     continue
                 try:
                     if fp.stat().st_size > 2_000_000:
@@ -1016,8 +1170,11 @@ submit_report(verdict: "pass"|"fail", score: 0-100, summary: string,
 
 verdict is "pass" only if there are no critical findings and at most one warning.
 Any critical finding, or many warnings, means "fail".
+score is REQUIRED and must be an integer 0-100; a missing or non-integer score
+fails the whole review (exit 2), so always provide it.
 The harness gates the final verdict on your score: the playbook passes only if
-score >= {pass_score}. Calibrate the score accordingly.
+score >= {pass_score} AND there are no critical findings — a critical finding
+always forces "fail" no matter how high the score. Calibrate accordingly.
 """
 
 
@@ -1036,6 +1193,41 @@ def try_parse_submit_from_text(text):
         if isinstance(obj, dict) and "verdict" in obj:
             return obj
     return None
+
+
+# Reasoning fields seen in OpenAI-compatible chat-completion responses. Values
+# are preserved on the assistant message so providers that require them echoed
+# back on later turns (DeepSeek reasoner, Kimi, some gateways) keep working,
+# and so they show up in --verbose and --dump-messages.
+REASONING_FIELDS = ("reasoning_content", "reasoning")
+
+# Cap for one reasoning value in the --verbose log line (full text is in the dump).
+REASONING_LOG_MAX = 2000
+
+
+def extract_reasoning(msg):
+    """Return the supported reasoning fields present in an assistant response.
+
+    Only non-empty values are kept; returns {} when the provider sent none, so
+    callers can merge the result straight into the assistant message.
+    """
+    if not isinstance(msg, dict):
+        return {}
+    return {f: msg[f] for f in REASONING_FIELDS if msg.get(f)}
+
+
+def reasoning_log_line(field, value, multi=False):
+    """Render one reasoning value as a single stderr log line.
+
+    Non-string values are JSON-encoded; newlines are collapsed and overly long
+    values are truncated (the full text stays in the dump file).
+    """
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    text = " ".join(text.split())  # keep the log line-based
+    if len(text) > REASONING_LOG_MAX:
+        text = text[:REASONING_LOG_MAX] + f" ... (+{len(text) - REASONING_LOG_MAX} chars)"
+    label = f"model reasoning [{field}]" if multi else "model reasoning"
+    return f"{label}: {text}"
 
 
 def run_agent(cfg, root, rules_text, excluded, tree, progress, dump_path=None, stats=None):
@@ -1067,12 +1259,19 @@ def run_agent(cfg, root, rules_text, excluded, tree, progress, dump_path=None, s
             progress.turn(turns + 1, max_turns)
             msg = llm_call(cfg, messages, TOOL_SCHEMAS, progress, stats=stats)
             assistant = {"role": "assistant", "content": msg.get("content")}
+            reasoning = extract_reasoning(msg)
+            assistant.update(reasoning)  # keep reasoning in history: some providers
+            # require it echoed back on later turns; it also lands in the dump.
             tool_calls = msg.get("tool_calls")
             if tool_calls:
                 assistant["tool_calls"] = tool_calls
             messages.append(assistant)
-            if progress.verbose and msg.get("content"):
-                progress.emit(f"model: {msg['content']}")
+            if progress.verbose:
+                multi = len(reasoning) > 1
+                for field, value in reasoning.items():
+                    progress.emit(reasoning_log_line(field, value, multi=multi))
+                if msg.get("content"):
+                    progress.emit(f"model: {msg['content']}")
 
             if not tool_calls:
                 text = msg.get("content") or ""
@@ -1131,16 +1330,26 @@ def run_agent(cfg, root, rules_text, excluded, tree, progress, dump_path=None, s
             "best assessment, even if incomplete."})
         msg = llm_call(cfg, messages, TOOL_SCHEMAS, progress, stats=stats)
         assistant = {"role": "assistant", "content": msg.get("content")}
-        if msg.get("tool_calls"):
-            assistant["tool_calls"] = msg["tool_calls"]
-            for tc in msg["tool_calls"]:
-                fn = tc.get("function") or {}
-                if fn.get("name") == "submit_report":
-                    progress.emit("→ submit_report (final, forced)")
-                    try:
-                        return finalize(json.loads(fn.get("arguments") or "{}"), root, cfg)
-                    except json.JSONDecodeError:
-                        pass
+        reasoning = extract_reasoning(msg)
+        assistant.update(reasoning)  # keep reasoning in history + dump
+        tool_calls = msg.get("tool_calls")
+        if tool_calls:
+            assistant["tool_calls"] = tool_calls
+        messages.append(assistant)  # the dump must include the final assistant message
+        if progress.verbose:
+            multi = len(reasoning) > 1
+            for field, value in reasoning.items():
+                progress.emit(reasoning_log_line(field, value, multi=multi))
+            if msg.get("content"):
+                progress.emit(f"model: {msg['content']}")
+        for tc in tool_calls or []:
+            fn = tc.get("function") or {}
+            if fn.get("name") == "submit_report":
+                progress.emit("→ submit_report (final, forced)")
+                try:
+                    return finalize(json.loads(fn.get("arguments") or "{}"), root, cfg)
+                except json.JSONDecodeError:
+                    pass
         parsed = try_parse_submit_from_text(msg.get("content") or "")
         if parsed:
             progress.ok("model submitted the report as plain text — finalizing")
@@ -1182,13 +1391,17 @@ def finalize(args, root, cfg):
             "message": str(f.get("message") or ""),
         })
     clean.sort(key=lambda f: (SEVERITY_ORDER[f["severity"]], f["file"], f["line"] or 0))
+    # Fail-closed: the score is required and must be an integer in [0, 100].
+    # A missing, non-integer, or out-of-range score is a fatal error (exit 2)
+    # — we never clamp, never guess, and never fall back to the model's
+    # verdict without a score to gate on.
     score = args.get("score")
-    try:
-        score = int(score) if score is not None else None
-        if score is not None:
-            score = max(0, min(100, score))
-    except (TypeError, ValueError):
-        score = None
+    if isinstance(score, bool) or not isinstance(score, int):
+        raise ReviewError(
+            "submit_report: score is required and must be an integer 0-100, "
+            f"got {score!r}")
+    if not 0 <= score <= 100:
+        raise ReviewError(f"submit_report: score must be between 0 and 100, got {score}")
     return {
         "verdict": verdict,
         "score": score,
@@ -1204,22 +1417,35 @@ def finalize(args, root, cfg):
 def apply_pass_score(report, threshold):
     """Recompute the verdict from the score against the passing threshold.
 
-    Returns (report, note). `note` is a human-readable string when the score
-    gate changed the model's verdict, else None. If the model gave no score we
-    cannot gate on it, so the model's verdict stands.
+    Fail-closed policy:
+      - the score must be an integer in [0, 100] (finalize() rejects anything
+        else before we get here; the gate is strict too);
+      - a pass requires score >= threshold;
+      - any critical finding vetoes a pass, no matter how high the score.
+
+    Returns (report, note). `note` is a human-readable string when the gate
+    changed the model's verdict, else None.
     """
     score = report.get("score")
+    if isinstance(score, bool) or not isinstance(score, int) or not 0 <= score <= 100:
+        raise ReviewError(f"report: score must be an integer 0-100, got {score!r}")
     model_verdict = report.get("verdict")
-    if score is None:
-        return report, None
-    gated = "pass" if score >= threshold else "fail"
+    has_critical = any(f.get("severity") == "critical"
+                       for f in report.get("findings") or [])
+    if score < threshold:
+        gated = "fail"
+        reason = f"score {score}/100 below pass_score {threshold}"
+    elif has_critical:
+        gated = "fail"
+        reason = f"critical finding(s) block a pass despite score {score}/100"
+    else:
+        gated = "pass"
+        reason = f"score {score}/100 meets pass_score {threshold}"
     if gated == model_verdict:
         return report, None
     report = dict(report)
     report["verdict"] = gated
-    note = (f"verdict '{model_verdict}' -> '{gated}' "
-            f"(score {score}/100 vs pass_score {threshold})")
-    return report, note
+    return report, f"verdict '{model_verdict}' -> '{gated}' ({reason})"
 
 
 def render_report(report, use_color):
