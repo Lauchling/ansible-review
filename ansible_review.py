@@ -258,22 +258,38 @@ def load_config(path):
     return cfg
 
 
+def bundled_config_path():
+    """Path to the config shipped next to this script (the repo's own config), if any."""
+    for name in ("ansible-review.yaml", "ansible-review.yml",
+                 ".ansible-review.yaml", ".ansible-review.yml"):
+        p = Path(__file__).resolve().parent / name
+        if p.is_file():
+            return p
+    return None
+
+
 def find_config(explicit):
     if explicit:
         p = Path(explicit)
         if not p.is_file():
             raise ReviewError(f"config file not found: {p}")
         return p
+    # 1. Working directory
     for name in ("ansible-review.yaml", "ansible-review.yml", ".ansible-review.yaml", ".ansible-review.yml"):
         p = Path.cwd() / name
         if p.is_file():
             return p
+    # 2. User-level config
     home_cfg = Path.home() / ".config" / "ansible-review" / "config.yaml"
     if home_cfg.is_file():
         return home_cfg
+    # 3. Fallback: config next to the script (the repo's own config)
+    script_cfg = bundled_config_path()
+    if script_cfg is not None:
+        return script_cfg
     raise ReviewError(
-        "no config file found (looked for ansible-review.yaml / .ansible-review.yaml in cwd "
-        "and ~/.config/ansible-review/config.yaml). Run 'ansible-review --init' first."
+        "no config file found (looked for ansible-review.yaml / .ansible-review.yaml in cwd, "
+        "~/.config/ansible-review/config.yaml, and next to the script). Run 'ansible-review --init' first."
     )
 
 
@@ -299,15 +315,138 @@ def bundled_rules_path():
     return Path(__file__).resolve().parent / "rules.md"
 
 
+_RULE_LINE_RE = re.compile(r"^- ([A-Za-z][A-Za-z0-9_-]*):")
+
+
+def _split_sections(text):
+    """Split a rules document into (header, [(section_title, section_body), ...])."""
+    header_lines = []
+    sections = []
+    title = None
+    body = []
+    for line in text.splitlines():
+        if line.startswith("## "):
+            if title is not None:
+                sections.append((title, "\n".join(body)))
+            title = line[3:].strip()
+            body = []
+        elif title is None:
+            header_lines.append(line)
+        else:
+            body.append(line)
+    if title is not None:
+        sections.append((title, "\n".join(body)))
+    return "\n".join(header_lines), sections
+
+
+def _split_rules(body):
+    """Split a section body into (preamble, [(rule_id, rule_block), ...]).
+
+    A rule block is a '- ID: ...' line plus its indented continuation lines.
+    """
+    lines = body.splitlines()
+    i = 0
+    n = len(lines)
+    preamble_lines = []
+    while i < n and not _RULE_LINE_RE.match(lines[i]):
+        preamble_lines.append(lines[i])
+        i += 1
+    rules = []
+    while i < n:
+        m = _RULE_LINE_RE.match(lines[i])
+        if not m:
+            i += 1
+            continue
+        block = [lines[i]]
+        i += 1
+        while i < n:
+            line = lines[i]
+            if line.strip() == "":
+                break
+            if line[:1] in (" ", "\t"):
+                block.append(line)
+                i += 1
+            else:
+                break
+        rules.append((m.group(1), "\n".join(block).rstrip()))
+    return "\n".join(preamble_lines).rstrip(), rules
+
+
+def combine_rules(local_text, repo_text):
+    """Merge two rules documents; for duplicate rule ids the local rules win."""
+    local_header, local_sections = _split_sections(local_text)
+    _, repo_sections = _split_sections(repo_text)
+
+    def section_map(sections):
+        d = {}
+        for title, body in sections:
+            preamble, rules = _split_rules(body)
+            d[title] = (preamble, rules)
+        return d
+
+    local_map = section_map(local_sections)
+    repo_map = section_map(repo_sections)
+
+    # Global set of local rule ids so repo duplicates are suppressed — including
+    # rules that appear before the first '##' section, or the whole document
+    # when it has no sections at all.
+    local_ids = set()
+    for _t, (_p, rules) in local_map.items():
+        local_ids.update(rid for rid, _ in rules)
+    _, header_rules = _split_rules(local_header)
+    local_ids.update(rid for rid, _ in header_rules)
+
+    # Section order: local sections first, then any repo-only sections.
+    titles = [t for t, _ in local_sections]
+    for t, _ in repo_sections:
+        if t not in titles:
+            titles.append(t)
+
+    parts = []
+    if local_header.strip():
+        parts.append(local_header.rstrip())
+    for title in titles:
+        local_preamble, local_rules = local_map.get(title, ("", []))
+        repo_preamble, repo_rules = repo_map.get(title, ("", []))
+        merged_rules = list(local_rules)
+        for rid, blk in repo_rules:
+            if rid not in local_ids:
+                merged_rules.append((rid, blk))
+        preamble = local_preamble or repo_preamble
+        if not merged_rules and not preamble:
+            continue
+        parts.append("")
+        parts.append(f"## {title}")
+        if preamble:
+            parts.append(preamble)
+        for _, blk in merged_rules:
+            parts.append(blk)
+    return "\n".join(parts).lstrip("\n").rstrip() + "\n"
+
+
 def load_rules(cfg_path, cfg):
     rules_rel = cfg.get("rules") or "rules.md"
+    local_path = None
     p = Path(rules_rel)
-    if not p.is_file():
-        # try relative to the config file
-        p = Path(cfg_path).parent / rules_rel
-    if not p.is_file():
-        raise ReviewError(f"rules file not found: {rules_rel}")
-    return p, p.read_text(encoding="utf-8")
+    if p.is_file():
+        local_path = p
+    else:
+        p2 = Path(cfg_path).parent / rules_rel
+        if p2.is_file():
+            local_path = p2
+    repo_path = bundled_rules_path()
+    has_repo = repo_path.is_file()
+
+    if local_path is not None:
+        local_text = local_path.read_text(encoding="utf-8")
+        # Both present and distinct files -> use both, local wins on duplicate ids.
+        if has_repo and local_path.resolve() != repo_path.resolve():
+            repo_text = repo_path.read_text(encoding="utf-8")
+            return local_path, combine_rules(local_text, repo_text)
+        return local_path, local_text
+    if has_repo:
+        return repo_path, repo_path.read_text(encoding="utf-8")
+    raise ReviewError(f"rules file not found: {rules_rel}")
 
 
 # --------------------------------------------------------------------------
@@ -1213,12 +1352,13 @@ def main(argv=None):
             f"root:   {root}",
             f"config: {cfg_path}",
             f"rules:  {rules_path}",
-            f"model:  {cfg.get('model')} @ {cfg.get('endpoint')}",
+            f"model:  {cfg.get('model') or '(unset)'} @ {cfg.get('endpoint') or '(unset)'}",
             f"budget: max_turns={cfg.get('max_turns', 30)} "
             f"timeout={cfg.get('timeout', 120)}s retries={cfg.get('retries', 2)}",
         ])
         progress.phase(1, 3, "Prepare")
-        rule_count = sum(1 for ln in rules_text.splitlines() if ln.strip().startswith("- "))
+        # Count top-level rule ids only ('- ID: ...'), not indented sub-bullets.
+        rule_count = sum(1 for ln in rules_text.splitlines() if _RULE_LINE_RE.match(ln))
         progress.note(f"rules loaded: {rule_count} rules")
         tree = build_tree(root, excluded)
         progress.note(f"directory tree: {len(tree.splitlines())} entries")

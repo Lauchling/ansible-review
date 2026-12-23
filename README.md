@@ -56,6 +56,24 @@ Plain Markdown. Each rule should have a stable id (e.g. `I1`, `SEC2`) so
 findings can cite them. The agent is told to grade strictly against these and
 to reference the rule id in every finding.
 
+## Config & rules fallback
+
+The tool never fails just because a file is missing from the working directory —
+it falls back to the copies shipped next to the script:
+
+- **Config** — looked up in this order:
+  1. `ansible-review.yaml` / `.ansible-review.yaml` in the working dir
+  2. `~/.config/ansible-review/config.yaml`
+  3. the config shipped next to the script (a placeholder — edit it, or run
+     `--init` for a project-local copy)
+- **Rules** — if there is no `rules.md` in the working dir, the repo's
+  `rules.md` (next to the script) is used. If **both** exist, they are merged:
+  your local rules come first and win on duplicate rule ids; repo-only rules
+  and sections are appended.
+
+So a bare `python3 ansible_review.py` in any folder reviews against the repo's
+rules unless you provide your own.
+
 ## CLI
 
 ```
@@ -64,8 +82,10 @@ ansible-review [--config FILE] [--path DIR] [--init] [--force]
                [--dump-messages FILE] [--test]
 ```
 
-- `--config` — config file (default: `./ansible-review.yaml`, then
-  `~/.config/ansible-review/config.yaml`)
+- `--config` — config file. Default lookup order: `ansible-review.yaml` /
+  `.ansible-review.yaml` in the working dir, then
+  `~/.config/ansible-review/config.yaml`, then the config shipped next to the
+  script (see [Config & rules fallback](#config--rules-fallback))
 - `--path` — ansible root to review (default: cwd)
 - `--init` / `--force` — write a starter config and copy the repo's `rules.md`
   into the current directory; `--force` overwrites
@@ -165,7 +185,11 @@ truncated at ~24KB.
 
 ## Tests
 
-`python3 tests/test_logging.py` drives the real tool against a scripted mock
-of the model endpoint (stdlib only) and asserts exit codes, stdout purity, and
-the stderr progress log across happy, failure, retry, and sandbox-escape
-scenarios. No live API or network access needed.
+- `python3 tests/test_logging.py` drives the real tool against a scripted mock
+  of the model endpoint (stdlib only) and asserts exit codes, stdout purity, and
+  the stderr progress log across happy, failure, retry, and sandbox-escape
+  scenarios.
+- `python3 tests/test_fallback.py` covers the config/rules fallback lookup and
+  the local+repo rules merge.
+
+No live API or network access needed.

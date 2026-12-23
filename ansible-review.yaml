@@ -1,0 +1,36 @@
+# ============================================================================
+# ansible-review — fallback configuration
+# ============================================================================
+# This config is used ONLY when none of these exist:
+#   1. ./ansible-review.yaml (or .ansible-review.yaml) in the current directory
+#   2. ~/.config/ansible-review/config.yaml
+#
+# To customise, run 'ansible-review --init' in your project directory to create
+# a project-local config, or edit this file.
+#
+# Required: endpoint, model, and one of api_key / api_key_env.
+# ------------------------------------------------------------------------
+
+# OpenAI-compatible base URL. Examples:
+#   https://api.openai.com/v1
+#   https://openrouter.ai/api/v1
+#   http://localhost:11434/v1        (Ollama)
+#   https://your-internal-gateway/v1
+endpoint:
+
+# Model name, e.g. gpt-5.2
+model:
+
+# Provide the API key either inline (not recommended) or by naming an
+# environment variable that holds it.
+# api_key: ***
+api_key_env: OPENAI_API_KEY
+
+# Rules file to grade against (resolved relative to your project directory).
+rules: rules.md
+
+# --- Tuning (reasonable defaults) ---
+max_turns: 30
+temperature: 0.2
+timeout: 120
+retries: 2

@@ -7,6 +7,7 @@ and the stderr progress log for each scenario.
 
 Run:  python3 tests/test_logging.py
 """
+import importlib.util
 import json
 import os
 import shutil
@@ -20,6 +21,10 @@ from pathlib import Path
 
 # Repo-relative so the suite runs from a checkout or anywhere else.
 TOOL = str(Path(__file__).resolve().parent.parent / "ansible_review.py")
+
+# The rules.md the fixture writes (kept in sync with make_fixture).
+FIXTURE_RULES = "# Rules\n\n- I1: No state: latest without a pin.\n- N1: Every task has a name.\n"
+
 RESULTS = []
 
 
@@ -101,9 +106,27 @@ def make_fixture(root):
     (root / "roles" / "web" / "tasks" / "main.yml").write_text(
         "---\n- name: web tasks\n  debug:\n    msg: hello\n", encoding="utf-8")
     (root / "inventory" / "hosts").write_text("web1\nweb2\n", encoding="utf-8")
-    (root / "rules.md").write_text(
-        "# Rules\n\n- I1: No state: latest without a pin.\n- N1: Every task has a name.\n",
-        encoding="utf-8")
+    (root / "rules.md").write_text(FIXTURE_RULES, encoding="utf-8")
+
+
+def expected_rules_loaded():
+    """The 'rules loaded: N rules' line the tool should print.
+
+    Computed from the tool's own merge logic (imported, not duplicated) so the
+    expectation stays correct even as the repo's rules.md grows or shrinks.
+    """
+    spec = importlib.util.spec_from_file_location("ar_under_test", TOOL)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load tool module from {TOOL}")
+    ar = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ar)
+    repo_rules = Path(TOOL).parent / "rules.md"
+    if repo_rules.is_file():
+        merged = ar.combine_rules(FIXTURE_RULES, repo_rules.read_text(encoding="utf-8"))
+    else:
+        merged = FIXTURE_RULES
+    count = sum(1 for ln in merged.splitlines() if ar._RULE_LINE_RE.match(ln))
+    return f"rules loaded: {count} rules"
 
 
 def write_config(root, port, extra=""):
@@ -186,7 +209,7 @@ def main():
         stderr_has=[
             "ansible-review 0.1.0",
             "Phase 1/3 · Prepare",
-            "rules loaded: 2 rules",
+            expected_rules_loaded(),
             "directory tree:",
             "Phase 2/3 · Review playbook",
             "Turn 1/30 — waiting for model…",
