@@ -11,9 +11,13 @@ Exit codes:
     1  review completed, playbook deemed insufficient
     2  review could not be completed (config/API/agent error)
 
+With --test the exit code signals the endpoint test instead:
+    0  endpoint reachable, auth accepted, model responded
+    2  test failed (config / connectivity / auth / model problem)
+
 Usage:
     ansible-review [--config FILE] [--path DIR] [--init] [--json FILE]
-                   [--markdown FILE] [--verbose] [--no-color]
+                   [--markdown FILE] [--verbose] [--no-color] [--test]
 """
 
 import argparse
@@ -392,6 +396,182 @@ def llm_call(cfg, messages, tools):
                 continue
             raise ReviewError(f"LLM request failed — {last_err}")
     raise ReviewError(f"LLM request failed after retries — {last_err}")
+
+
+# --------------------------------------------------------------------------
+# Endpoint test (--test)
+# --------------------------------------------------------------------------
+
+def _auth_description(cfg):
+    """Human-readable description of where the API key comes from."""
+    if cfg.get("api_key"):
+        return "inline api_key"
+    env = cfg.get("api_key_env")
+    if env:
+        return f"env {env}"
+    return "(none configured)"
+
+
+def probe_endpoint(cfg, api_key):
+    """Send a minimal chat-completion probe to the configured endpoint.
+
+    Returns (ok, detail, kind). ``kind`` is None on success, otherwise one of
+    'connectivity', 'auth', 'model', 'protocol', 'server'. Transient errors
+    (5xx, network, timeout) are retried like llm_call does.
+    """
+    endpoint = str(cfg.get("endpoint") or "").rstrip("/")
+    model = str(cfg.get("model") or "")
+    url = endpoint + "/chat/completions"
+    body = {"model": model, "messages": [{"role": "user", "content": "ping"}]}
+    data = json.dumps(body).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    timeout = float(cfg.get("timeout", 120))
+    retries = int(cfg.get("retries", 2))
+    started = time.monotonic()
+    last_detail = ""
+    for attempt in range(retries + 1):
+        try:
+            req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                status = getattr(resp, "status", None) or resp.getcode()
+            try:
+                payload = json.loads(raw)
+                reply = payload["choices"][0]["message"].get("content") or ""
+            except (json.JSONDecodeError, KeyError, IndexError, AttributeError, TypeError):
+                return False, (
+                    f"HTTP {status} response was not an OpenAI-compatible "
+                    f"chat completion: {raw[:200]!r}"
+                ), "protocol"
+            elapsed = int((time.monotonic() - started) * 1000)
+            reply = " ".join(str(reply).split())
+            return True, f"HTTP {status} in {elapsed} ms — model replied: {reply[:80]!r}", None
+        except urllib.error.HTTPError as e:
+            detail = ""
+            try:
+                detail = e.read().decode("utf-8", errors="replace")[:300]
+            except Exception:
+                pass
+            if e.code in (401, 403):
+                return False, f"HTTP {e.code} — authentication rejected: {detail}", "auth"
+            low = detail.lower()
+            if "model" in low and any(
+                w in low for w in ("not found", "does not exist", "unknown", "not supported", "invalid")
+            ):
+                return False, f"HTTP {e.code} — model '{model}' not available: {detail}", "model"
+            if e.code == 404:
+                return False, (
+                    f"HTTP 404 — no such path; is '{endpoint}' the base URL "
+                    f"of an OpenAI-compatible API?"
+                ), "protocol"
+            if e.code >= 500 and attempt < retries:
+                last_detail = f"HTTP {e.code}: {detail}"
+                time.sleep(2 * (attempt + 1))
+                continue
+            return False, f"HTTP {e.code}: {detail}", "server"
+        except urllib.error.URLError as e:
+            last_detail = f"network error: {e.reason}"
+            if attempt < retries:
+                time.sleep(2 * (attempt + 1))
+                continue
+            return False, last_detail, "connectivity"
+        except TimeoutError:
+            last_detail = "timed out"
+            if attempt < retries:
+                time.sleep(2)
+                continue
+            return False, last_detail, "connectivity"
+    return False, f"endpoint test failed after retries — {last_detail}", "connectivity"
+
+
+def run_endpoint_test(cfg, verbose=False):
+    """Validate the configured LLM endpoint without running a review.
+
+    Checks connectivity, auth, and model reachability with a single minimal
+    probe. Returns a result dict: endpoint, model, auth, checks, ok.
+    """
+    endpoint = str(cfg.get("endpoint") or "").rstrip("/")
+    model = str(cfg.get("model") or "")
+    if not endpoint:
+        raise ReviewError("config: 'endpoint' is required")
+    if not model:
+        raise ReviewError("config: 'model' is required")
+
+    try:
+        api_key = resolve_api_key(cfg)
+    except ReviewError as e:
+        # Missing credentials is itself a failed check, reported as such.
+        return {
+            "endpoint": endpoint,
+            "model": model,
+            "auth": _auth_description(cfg),
+            "checks": [("auth", False, str(e))],
+            "ok": False,
+        }
+
+    ok, detail, kind = probe_endpoint(cfg, api_key)
+    if verbose:
+        print(f"[ansible-review] probe ok={ok} kind={kind} detail={detail}", file=sys.stderr)
+
+    if ok:
+        checks = [
+            ("connectivity", True, f"reachable — {detail}"),
+            ("auth", True, "credentials accepted"),
+            ("model", True, f"'{model}' responded"),
+        ]
+    elif kind == "connectivity":
+        checks = [("connectivity", False, detail)]
+    elif kind == "auth":
+        checks = [
+            ("connectivity", True, f"reachable at {endpoint}"),
+            ("auth", False, detail),
+        ]
+    elif kind == "model":
+        checks = [
+            ("connectivity", True, f"reachable at {endpoint}"),
+            ("auth", True, "credentials accepted"),
+            ("model", False, detail),
+        ]
+    else:  # protocol / server
+        checks = [
+            ("connectivity", True, f"reachable at {endpoint}"),
+            ("protocol" if kind == "protocol" else "endpoint", False, detail),
+        ]
+
+    return {
+        "endpoint": endpoint,
+        "model": model,
+        "auth": _auth_description(cfg),
+        "checks": checks,
+        "ok": ok,
+    }
+
+
+def render_test_report(result, use_color):
+    """Render the endpoint test result for the terminal."""
+    c = {
+        "red": "\033[1;31m", "green": "\033[1;32m",
+        "dim": "\033[2m", "bold": "\033[1m", "reset": "\033[0m",
+    } if use_color else {k: "" for k in ("red", "green", "dim", "bold", "reset")}
+
+    lines = []
+    lines.append(c["bold"] + "LLM endpoint test" + c["reset"])
+    lines.append(f"  endpoint: {result['endpoint']}")
+    lines.append(f"  model:    {result['model']}")
+    lines.append(f"  auth:     {result['auth']}")
+    lines.append(c["dim"] + "-" * 64 + c["reset"])
+    for label, ok, detail in result["checks"]:
+        mark = f"{c['green']}PASS{c['reset']}" if ok else f"{c['red']}FAIL{c['reset']}"
+        lines.append(f"  [{mark}] {label.ljust(12)} {detail}")
+    lines.append("")
+    if result["ok"]:
+        lines.append(f"{c['green']}OK{c['reset']} — endpoint reachable, auth accepted, model available.")
+    else:
+        lines.append(f"{c['red']}FAILED{c['reset']} — endpoint test did not pass; see above.")
+    return "\n".join(lines)
 
 
 # --------------------------------------------------------------------------
@@ -867,6 +1047,11 @@ def main(argv=None):
     ap.add_argument("--markdown", dest="md_out", help="also write the report as Markdown to this file")
     ap.add_argument("--verbose", action="store_true", help="print tool calls to stderr")
     ap.add_argument("--no-color", action="store_true", help="disable ANSI colors")
+    ap.add_argument(
+        "--test", action="store_true",
+        help="test the configured LLM endpoint (connectivity, auth, model) and exit; "
+             "0=endpoint OK, 2=test failed",
+    )
     ap.add_argument("--version", action="version", version=f"ansible-review {VERSION}")
     args = ap.parse_args(argv)
 
@@ -876,12 +1061,20 @@ def main(argv=None):
     try:
         cfg_path = find_config(args.config)
         cfg = load_config(cfg_path)
+        use_color = sys.stdout.isatty() and not args.no_color and not os.environ.get("NO_COLOR")
+
+        if args.test:
+            if args.verbose:
+                print(f"[ansible-review] endpoint test config={cfg_path}", file=sys.stderr)
+            result = run_endpoint_test(cfg, args.verbose)
+            print(render_test_report(result, use_color))
+            return 0 if result["ok"] else 2
+
         rules_path, rules_text = load_rules(cfg_path, cfg)
         root = Path(args.path).resolve()
         if not root.is_dir():
             raise ReviewError(f"not a directory: {args.path}")
         excluded = make_excluder(cfg)
-        use_color = sys.stdout.isatty() and not args.no_color and not os.environ.get("NO_COLOR")
 
         if args.verbose:
             print(f"[ansible-review] root={root} config={cfg_path} rules={rules_path}", file=sys.stderr)
