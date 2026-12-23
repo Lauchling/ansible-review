@@ -266,5 +266,9 @@ of failing the run.
   bound, and — with the hang fixtures isolated in their own process group —
   that a catastrophic-backtracking pattern terminates instead of hanging the
   harness.
+- `python3 tests/test_turn_budget.py` pins the turn-budget accounting: exact
+  LLM call counts for max_turns 0, 1, and N (exploration turns plus one final
+  forced submission attempt), the matching prompt and README wording, and
+  deterministic exhaustion behavior.
 
 No live API or network access needed.
