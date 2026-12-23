@@ -61,7 +61,7 @@ to reference the rule id in every finding.
 ```
 ansible-review [--config FILE] [--path DIR] [--init] [--force]
                [--json FILE] [--markdown FILE] [--verbose] [--no-color]
-               [--test]
+               [--dump-messages FILE] [--test]
 ```
 
 - `--config` — config file (default: `./ansible-review.yaml`, then
@@ -70,8 +70,11 @@ ansible-review [--config FILE] [--path DIR] [--init] [--force]
 - `--init` / `--force` — write a starter config + rules; `--force` overwrites
 - `--json` / `--markdown` — also write a machine-readable report
 - `--verbose` — extra detail on stderr (full tool arguments, result previews,
-  model replies)
+  and the model's reasoning text each turn)
 - `--no-color` — disable ANSI colors (also honors `NO_COLOR`)
+- `--dump-messages FILE` — write the full message history (system prompt, directory
+  tree, every assistant message incl. reasoning, every tool result) to a JSON file
+  for debugging; written even if the review errors out
 - `--test` — test the configured LLM endpoint and exit without running a
   review (see below)
 
@@ -91,6 +94,25 @@ pass, `2` on any failure (bad config, unreachable endpoint, rejected key,
 unknown model, non-OpenAI-compatible response). The probe honors `timeout`
 and `retries` from the config, so transient 5xx/network errors are retried
 like in a real run.
+
+## Debugging the model (reasoning + message dump)
+
+Two ways to see what the model is actually doing:
+
+- `--verbose` prints the model's reasoning text each turn to stderr (in addition
+  to tool arguments and result previews), so you can follow its thinking live.
+- `--dump-messages FILE` writes the entire message history to a JSON file —
+  system prompt, directory tree, every assistant message (including reasoning),
+  and every tool result. Useful for offline inspection; it is written even if
+  the review errors out.
+
+```bash
+# follow the reasoning live
+ansible-review --verbose
+
+# dump the full conversation for offline inspection
+ansible-review --dump-messages messages.json
+```
 
 ## Terminal output
 

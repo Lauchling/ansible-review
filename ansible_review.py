@@ -903,7 +903,7 @@ def try_parse_submit_from_text(text):
     return None
 
 
-def run_agent(cfg, root, rules_text, excluded, tree, progress):
+def run_agent(cfg, root, rules_text, excluded, tree, progress, dump_path=None):
     max_turns = int(cfg.get("max_turns", 30))
     system = SYSTEM_TEMPLATE.format(rules=rules_text.strip(), max_turns=max_turns)
     messages = [
@@ -913,90 +913,105 @@ def run_agent(cfg, root, rules_text, excluded, tree, progress):
             f"Directory tree:\n{tree}\n\n"
             f"Begin by exploring with the tools, then call submit_report."},
     ]
+
+    def _dump():
+        if not dump_path:
+            return
+        try:
+            with open(dump_path, "w", encoding="utf-8") as f:
+                json.dump(messages, f, indent=2, ensure_ascii=False)
+            progress.ok(f"message dump written: {dump_path}")
+        except OSError as e:
+            progress.warn(f"could not write message dump: {e}")
+
     tools = ToolExecutor(root, excluded)
     turns = 0
+    try:
+        while turns < max_turns:
+            progress.turn(turns + 1, max_turns)
+            msg = llm_call(cfg, messages, TOOL_SCHEMAS, progress)
+            assistant = {"role": "assistant", "content": msg.get("content")}
+            tool_calls = msg.get("tool_calls")
+            if tool_calls:
+                assistant["tool_calls"] = tool_calls
+            messages.append(assistant)
+            if progress.verbose and msg.get("content"):
+                progress.emit(f"model: {msg['content']}")
 
-    while turns < max_turns:
-        progress.turn(turns + 1, max_turns)
+            if not tool_calls:
+                text = msg.get("content") or ""
+                parsed = try_parse_submit_from_text(text)
+                if parsed:
+                    progress.ok("model submitted the report as plain text — finalizing")
+                    return finalize(parsed, root, cfg)
+                progress.warn(f"model replied without a tool call ({len(text)} chars) — nudging it to continue")
+                messages.append({"role": "user", "content":
+                    "You replied without calling any tool. Continue your review, "
+                    "or call submit_report if you are done."})
+                turns += 1
+                continue
+
+            for tc in tool_calls:
+                fn = tc.get("function") or {}
+                name = fn.get("name") or "?"
+                raw_args = fn.get("arguments") or "{}"
+                try:
+                    args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                except json.JSONDecodeError:
+                    progress.fail(f"{name} — tool arguments were not valid JSON")
+                    messages.append({"role": "tool", "tool_call_id": tc.get("id", ""),
+                                     "content": f"error: tool arguments were not valid JSON: {raw_args[:200]}"})
+                    continue
+                progress.emit(f"→ {name} {describe_args(name, args)}".rstrip())
+                if progress.verbose:
+                    progress.emit(f"    raw args: {str(raw_args)[:400]}")
+
+                if name == "submit_report":
+                    n_findings = len(args.get("findings") or []) if isinstance(args, dict) else 0
+                    progress.ok(f"submit_report received ({n_findings} findings) — finalizing")
+                    return finalize(args, root, cfg)
+                try:
+                    result = tools.dispatch(name, args if isinstance(args, dict) else {})
+                except ReviewError as e:
+                    progress.fail(f"{name} → {e}")
+                    result = f"error: {e}"
+                except Exception as e:  # noqa: BLE001 — tool errors must not crash the review
+                    progress.fail(f"{name} → {type(e).__name__}: {e}")
+                    result = f"error: {e}"
+                else:
+                    if result.startswith("invalid regex"):
+                        progress.warn(f"{name} → {result}")
+                    else:
+                        progress.ok(f"{name} → {summarize_result(name, result)}")
+                    if progress.verbose:
+                        progress.emit(f"    result: {result[:200]}".replace("\n", " "))
+                messages.append({"role": "tool", "tool_call_id": tc.get("id", ""), "content": result})
+            turns += 1
+
+        # Out of turns: one final forced attempt without tools.
+        progress.warn(f"turn budget exhausted ({max_turns} turns) — requesting a final submission")
+        messages.append({"role": "user", "content":
+            "You have exhausted your turns. You must call submit_report now with your "
+            "best assessment, even if incomplete."})
         msg = llm_call(cfg, messages, TOOL_SCHEMAS, progress)
         assistant = {"role": "assistant", "content": msg.get("content")}
-        tool_calls = msg.get("tool_calls")
-        if tool_calls:
-            assistant["tool_calls"] = tool_calls
-        messages.append(assistant)
-
-        if not tool_calls:
-            text = msg.get("content") or ""
-            parsed = try_parse_submit_from_text(text)
-            if parsed:
-                progress.ok("model submitted the report as plain text — finalizing")
-                return finalize(parsed, root, cfg)
-            progress.warn(f"model replied without a tool call ({len(text)} chars) — nudging it to continue")
-            messages.append({"role": "user", "content":
-                "You replied without calling any tool. Continue your review, "
-                "or call submit_report if you are done."})
-            turns += 1
-            continue
-
-        for tc in tool_calls:
-            fn = tc.get("function") or {}
-            name = fn.get("name") or "?"
-            raw_args = fn.get("arguments") or "{}"
-            try:
-                args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-            except json.JSONDecodeError:
-                progress.fail(f"{name} — tool arguments were not valid JSON")
-                messages.append({"role": "tool", "tool_call_id": tc.get("id", ""),
-                                 "content": f"error: tool arguments were not valid JSON: {raw_args[:200]}"})
-                continue
-            progress.emit(f"→ {name} {describe_args(name, args)}".rstrip())
-            if progress.verbose:
-                progress.emit(f"    raw args: {str(raw_args)[:400]}")
-
-            if name == "submit_report":
-                n_findings = len(args.get("findings") or []) if isinstance(args, dict) else 0
-                progress.ok(f"submit_report received ({n_findings} findings) — finalizing")
-                return finalize(args, root, cfg)
-            try:
-                result = tools.dispatch(name, args if isinstance(args, dict) else {})
-            except ReviewError as e:
-                progress.fail(f"{name} → {e}")
-                result = f"error: {e}"
-            except Exception as e:  # noqa: BLE001 — tool errors must not crash the review
-                progress.fail(f"{name} → {type(e).__name__}: {e}")
-                result = f"error: {type(e).__name__}: {e}"
-            else:
-                if result.startswith("invalid regex"):
-                    progress.warn(f"{name} → {result}")
-                else:
-                    progress.ok(f"{name} → {summarize_result(name, result)}")
-                if progress.verbose:
-                    progress.emit(f"    result: {result[:200]}".replace("\n", " "))
-            messages.append({"role": "tool", "tool_call_id": tc.get("id", ""), "content": result})
-        turns += 1
-
-    # Out of turns: one final forced attempt without tools.
-    progress.warn(f"turn budget exhausted ({max_turns} turns) — requesting a final submission")
-    messages.append({"role": "user", "content":
-        "You have exhausted your turns. You must call submit_report now with your "
-        "best assessment, even if incomplete."})
-    msg = llm_call(cfg, messages, TOOL_SCHEMAS, progress)
-    assistant = {"role": "assistant", "content": msg.get("content")}
-    if msg.get("tool_calls"):
-        assistant["tool_calls"] = msg["tool_calls"]
-        for tc in msg["tool_calls"]:
-            fn = tc.get("function") or {}
-            if fn.get("name") == "submit_report":
-                progress.emit("→ submit_report (final, forced)")
-                try:
-                    return finalize(json.loads(fn.get("arguments") or "{}"), root, cfg)
-                except json.JSONDecodeError:
-                    pass
-    parsed = try_parse_submit_from_text(msg.get("content") or "")
-    if parsed:
-        progress.ok("model submitted the report as plain text — finalizing")
-        return finalize(parsed, root, cfg)
-    raise ReviewError("agent did not submit a report within max_turns")
+        if msg.get("tool_calls"):
+            assistant["tool_calls"] = msg["tool_calls"]
+            for tc in msg["tool_calls"]:
+                fn = tc.get("function") or {}
+                if fn.get("name") == "submit_report":
+                    progress.emit("→ submit_report (final, forced)")
+                    try:
+                        return finalize(json.loads(fn.get("arguments") or "{}"), root, cfg)
+                    except json.JSONDecodeError:
+                        pass
+        parsed = try_parse_submit_from_text(msg.get("content") or "")
+        if parsed:
+            progress.ok("model submitted the report as plain text — finalizing")
+            return finalize(parsed, root, cfg)
+        raise ReviewError("agent did not submit a report within max_turns")
+    finally:
+        _dump()
 
 
 # --------------------------------------------------------------------------
@@ -1195,6 +1210,12 @@ def main(argv=None):
                     help="extra detail on stderr (full tool arguments, result previews, model replies)")
     ap.add_argument("--no-color", action="store_true", help="disable ANSI colors")
     ap.add_argument(
+        "--dump-messages", dest="dump_messages", metavar="FILE",
+        help="write the full message history (system prompt, directory tree, every "
+             "assistant message incl. reasoning, and every tool result) to this JSON "
+             "file for debugging; written even if the review errors out",
+    )
+    ap.add_argument(
         "--test", action="store_true",
         help="test the configured LLM endpoint (connectivity, auth, model) and exit; "
              "0=endpoint OK, 2=test failed",
@@ -1240,7 +1261,8 @@ def main(argv=None):
         progress.note(f"directory tree: {len(tree.splitlines())} entries")
 
         progress.phase(2, 3, "Review playbook")
-        report = run_agent(cfg, root, rules_text, excluded, tree, progress)
+        report = run_agent(cfg, root, rules_text, excluded, tree, progress,
+                           dump_path=args.dump_messages)
 
         progress.phase(3, 3, "Finalize report")
         print(render_report(report, use_color))
