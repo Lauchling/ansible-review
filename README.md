@@ -43,7 +43,7 @@ rules: rules.md
 max_turns: 30                        # turn budget; on exhaustion, one final forced submission attempt is added
 temperature: 0.2
 timeout: 120
-retries: 2                           # retries for transient failures (429/5xx/network/timeout); exponential backoff
+retries: 2                           # retries for transient failures (429/5xx/network/timeout/connection-loss); exponential backoff
 search_timeout: 10                  # hard wall-clock bound (seconds) for one search_files run
 pass_score: 70                        # minimum score (0-100) for a "pass" verdict
 # exclude:
@@ -160,9 +160,9 @@ It sends a single minimal `/chat/completions` probe and reports three checks:
 pass, `2` on any failure (bad config, unreachable endpoint, rejected key,
 unknown model, non-OpenAI-compatible response). The probe honors `timeout`
 and `retries` from the config, so transient failures — HTTP 429 rate limits,
-5xx, network errors, and timeouts — are retried like in a real run. A 429 is
-retried with bounded exponential backoff (2s, 4s, 8s, … capped at 30s) and a
-`Retry-After` header, when present, is honored verbatim.
+5xx, network errors, timeouts, and connection loss — are retried like in a
+real run. A 429 is retried with bounded exponential backoff (2s, 4s, 8s, …
+capped at 30s) and a `Retry-After` header, when present, is honored verbatim.
 
 ## Debugging the model (reasoning + message dump)
 

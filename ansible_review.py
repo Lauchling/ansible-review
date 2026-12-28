@@ -24,6 +24,7 @@ Usage:
 """
 
 import argparse
+import http.client
 import json
 import math
 import os
@@ -1131,6 +1132,21 @@ def llm_call(cfg, messages, tools, progress=None, stats=None):
                 time.sleep(delay)
                 continue
             raise ReviewError(f"LLM request failed — {last_err}")
+        # The server (or an intermediary proxy) closed the connection before
+        # the declared Content-Length had been sent — e.g. an upstream
+        # generation timeout or a crashed worker. http.client.HTTPException
+        # covers IncompleteRead, BadStatusLine and RemoteDisconnected;
+        # ConnectionError covers bare socket resets that urllib does not
+        # wrap. Both are transient: retry like other network errors.
+        except (http.client.HTTPException, ConnectionError) as e:
+            last_err = f"connection lost: {type(e).__name__}: {_one_line(e)}"
+            if attempt < retries:
+                delay = 2 * (attempt + 1)
+                if progress:
+                    progress.warn(f"LLM request failed ({last_err}) — retry {attempt + 1}/{retries} in {delay}s")
+                time.sleep(delay)
+                continue
+            raise ReviewError(f"LLM request failed — {last_err}")
         except (json.JSONDecodeError, KeyError, IndexError, TypeError) as e:
             raise ReviewError(f"LLM returned an unexpected response: {_one_line(e)}")
         # socket.timeout is not a TimeoutError subclass on Python <= 3.9 (it
@@ -1167,7 +1183,8 @@ def probe_endpoint(cfg, api_key):
 
     Returns (ok, detail, kind). ``kind`` is None on success, otherwise one of
     'connectivity', 'auth', 'model', 'protocol', 'server'. Transient errors
-    (429 rate-limit, 5xx, network, timeout) are retried like llm_call does.
+    (429 rate-limit, 5xx, network, timeout, connection loss) are retried
+    like llm_call does.
     """
     endpoint = str(cfg.get("endpoint") or "").rstrip("/")
     model = str(cfg.get("model") or "")
@@ -1230,6 +1247,14 @@ def probe_endpoint(cfg, api_key):
             return False, f"HTTP {e.code}: {detail}", "server"
         except urllib.error.URLError as e:
             last_detail = f"network error: {e.reason}"
+            if attempt < retries:
+                time.sleep(2 * (attempt + 1))
+                continue
+            return False, last_detail, "connectivity"
+        # Truncated response / dropped connection: retry like other network
+        # errors (see llm_call).
+        except (http.client.HTTPException, ConnectionError) as e:
+            last_detail = f"connection lost: {type(e).__name__}: {_one_line(e)}"
             if attempt < retries:
                 time.sleep(2 * (attempt + 1))
                 continue
